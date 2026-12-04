@@ -1,0 +1,318 @@
+---
+title: "Chapter 11 — Exercises"
+subtitle: "Section 11.5 · Forecasting: Principles and Practice (2nd ed.) · solutions in R and Python"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+# The "retail" exercises use the book's retail.xlsx file (one Australian retail series of my choice).
+retail_file <- Sys.getenv("FPP_RETAIL", "../data/external/retail.xlsx")
+if (!file.exists(retail_file)) {
+  dir.create(dirname(retail_file), showWarnings = FALSE, recursive = TRUE)
+  try(download.file("https://otexts.com/fpp2/extrafiles/retail.xlsx", retail_file, mode = "wb", quiet = TRUE),
+      silent = TRUE)
+}
+has_retail <- file.exists(retail_file)
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch11 as c11
+ax_ = plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+retail_file = os.environ.get("FPP_RETAIL", "../data/external/retail.xlsx")
+has_retail = os.path.exists(retail_file)
+```
+
+> **Acknowledgement.** Exercises from Section 11.5 of *Forecasting: Principles and Practice*
+> (2nd ed.) by **Rob J Hyndman and George Athanasopoulos** (<https://otexts.com/fpp2/>).
+> The questions are paraphrased; the answers are my own.
+
+> **Data note.** Exercises 1 and 3 use "your retail time series" from the book's
+> `retail.xlsx` file (downloaded automatically into `data/external/` the first time; if the
+> download fails, save <https://otexts.com/fpp2/extrafiles/retail.xlsx> there yourself).
+> Like the book, I use series **A3349873A**. Without the file those chunks are skipped.
+
+### Load my retail series {.tabset .tabset-pills}
+
+#### R
+
+```{r retail, eval=has_retail}
+retaildata <- readxl::read_excel(retail_file, skip = 1)
+myts <- ts(retaildata[["A3349873A"]], frequency = 12, start = c(1982, 4))
+autoplot(myts) + ggtitle("My retail series (A3349873A)") + ylab("$ million")
+```
+
+#### Python
+
+```{python retail-py}
+if has_retail:
+    retaildata = pd.read_excel(retail_file, skiprows=1)
+    myts = fpp.make_ts(retaildata["A3349873A"].to_numpy(), start=(1982, 4), frequency=12, name="retail")
+    ax_ = fpp.autoplot(myts, title="My retail series (A3349873A)", ylab="$ million")
+    plt.show()
+else:
+    print("retail.xlsx not found - retail exercises skipped")
+```
+
+# Exercise 1 — TBATS on the retail series
+
+*Use `tbats()` to model your retail time series. (a) Check the residuals and produce forecasts.
+(b) Does this completely automated approach work for these data? (c) Have you saved any degrees
+of freedom by using Fourier terms rather than seasonal differencing?*
+
+### (a) Fit, residuals and forecasts {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1a, eval=has_retail}
+fit_tb <- tbats(myts)
+fit_tb
+checkresiduals(fit_tb)
+fc_tb <- forecast(fit_tb, h = 36)
+autoplot(fc_tb) + ylab("$ million")
+```
+
+#### Python
+
+```{python ex1a-py}
+if has_retail:
+    from statsforecast.models import AutoTBATS
+    fit_tb = AutoTBATS(season_length=[12]).fit(myts.to_numpy())
+    md = fit_tb.model_
+    print("Box-Cox lambda:", md["BoxCox_lambda"], "| harmonics k:", md["k_vector"],
+          "| ARMA(p,q):", (md["p"], md["q"]), "|", md["description"])
+    resid = pd.Series(np.ravel(md["errors"]), index=myts.index)
+    ax_ = fpp.checkresiduals(resid, df=len(md["optim_params"]), m=12, title="Residuals from TBATS")
+    fc_tb = c11.sf_to_forecast(myts, fit_tb.predict(h=36, level=[80, 95]), "TBATS")
+    ax_ = fpp.plot_forecast(fc_tb, ylab="$ million")
+    plt.show()
+```
+
+### (b) Does it work? — test it {.tabset .tabset-pills}
+
+I hold out the last 3 years and compare TBATS with ETS and a seasonal ARIMA.
+
+#### R
+
+```{r ex1b, eval=has_retail}
+tr <- window(myts, end = c(2010, 12)); te <- window(myts, start = c(2011, 1))
+rbind(TBATS = accuracy(forecast(tbats(tr), h = 36), te)["Test set", c("RMSE", "MAE", "MAPE", "MASE")],
+      ETS   = accuracy(forecast(ets(tr), h = 36), te)["Test set", c("RMSE", "MAE", "MAPE", "MASE")],
+      ARIMA = accuracy(forecast(auto.arima(tr, lambda = 0), h = 36), te)["Test set", c("RMSE", "MAE", "MAPE", "MASE")])
+```
+
+#### Python
+
+```{python ex1b-py}
+if has_retail:
+    from statsforecast.models import AutoTBATS, AutoETS, AutoARIMA
+    tr, te = fpp.window(myts, end=(2010, 12)), fpp.window(myts, start=(2011, 1))
+    acc = lambda f: fpp.accuracy(f, te, train=tr).loc["Test set", ["RMSE", "MAE", "MAPE", "MASE"]]
+    out = pd.DataFrame({
+        "TBATS": acc(AutoTBATS(season_length=[12]).fit(tr.to_numpy()).predict(h=36)["mean"]),
+        "ETS": acc(AutoETS(season_length=12).fit(tr.to_numpy()).predict(h=36)["mean"]),
+        "ARIMA": acc(np.exp(AutoARIMA(season_length=12).fit(np.log(tr.to_numpy())).predict(h=36)["mean"])),
+    }).T.round(3)
+    print(out)
+```
+
+**Answer (b).** TBATS gives sensible-looking forecasts with no manual choices, and its residuals
+are close to white noise for a smoothly seasonal series like this one. But it is not
+automatically the best: on the test period it is usually similar to, or a little worse than, ETS
+or ARIMA, and its prediction intervals tend to be wide. It works, but it should still be
+compared with the simpler alternatives.
+
+### (c) Degrees of freedom: Fourier terms vs seasonal differencing {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1c, eval=has_retail}
+n_par_tbats <- length(fit_tb$parameters$vect) + length(fit_tb$seed.states)
+fit_ar <- auto.arima(myts, lambda = 0)
+c(tbats_parameters_plus_initial_states = n_par_tbats,
+  tbats_seasonal_states = 2 * sum(fit_tb$k.vector),
+  arima_coefficients = length(coef(fit_ar)),
+  observations_lost_to_differencing = arimaorder(fit_ar)[["d"]] + 12 * arimaorder(fit_ar)[["D"]])
+```
+
+#### Python
+
+```{python ex1c-py}
+if has_retail:
+    from statsforecast.arima import arima_string
+    ar = AutoARIMA(season_length=12).fit(np.log(myts.to_numpy()))
+    order = ar.model_["arma"]          # (p, q, P, Q, m, d, D)
+    print({"tbats_parameters_plus_initial_states": len(md["optim_params"]) + len(md["seed_states"]),
+           "tbats_seasonal_states": 2 * int(np.sum(md["k_vector"])),
+           "arima_model": arima_string(ar.model_),
+           "arima_coefficients": len(ar.model_["coef"]),
+           "observations_lost_to_differencing": order[5] + 12 * order[6]})
+```
+
+**Answer (c).** A seasonal ARIMA model with seasonal differencing "uses up" 12 observations
+(plus one for a first difference) and then needs only a few coefficients. TBATS keeps all
+observations but must estimate $2k$ initial seasonal states plus smoothing parameters. With
+monthly data and $k$ around 5, TBATS estimates *more* quantities than a seasonal ARIMA model,
+so there is no real saving of degrees of freedom for a period as short as 12. Fourier terms
+save degrees of freedom when the period is long (e.g. 52, 169, 336), where a full set of
+seasonal dummies/states or seasonal differencing would be very costly.
+
+# Exercise 2 — TBATS for weekly US gasoline supply
+
+*For the weekly data on US finished motor gasoline products supplied (`gasoline`): (a) fit a
+TBATS model; (b) check the residuals and produce forecasts; (c) could you model these data
+with any of the other methods in this book?*
+
+### (a) + (b) Fit, residuals and forecasts {.tabset .tabset-pills}
+
+#### R
+
+```{r ex2ab, cache=TRUE}
+fit_g <- tbats(gasoline)
+fit_g
+checkresiduals(fit_g)
+autoplot(forecast(fit_g, h = 104)) + ylab("million barrels per day")
+```
+
+#### Python
+
+```{python ex2ab-py}
+from statsforecast.models import AutoTBATS
+gas = fpp.load("gasoline")
+# statsforecast needs an integer period, so 52 is used instead of 52.18 (R's tbats allows 52.18).
+fit_g = AutoTBATS(season_length=[52]).fit(gas.to_numpy())
+print("harmonics:", fit_g.model_["k_vector"], "|", fit_g.model_["description"])
+resid_g = pd.Series(np.ravel(fit_g.model_["errors"]), index=gas.index)
+ax_ = fpp.checkresiduals(resid_g, df=len(fit_g.model_["optim_params"]), lag=104, m=52, title="Residuals from TBATS")
+fc_g = c11.sf_to_forecast(gas, fit_g.predict(h=104, level=[80, 95]), "TBATS")
+ax_ = fpp.plot_forecast(fc_g, ylab="million barrels per day")
+plt.show()
+```
+
+The residuals have little remaining autocorrelation but some large values; the forecasts continue the
+recent flat trend with the annual summer peak, and the intervals are wide.
+
+### (c) Other methods: STL + ETS and dynamic harmonic regression {.tabset .tabset-pills}
+
+Yes — weekly data with a non-integer period can be handled by (i) STL on the data with
+`frequency = 52.18` plus a non-seasonal model for the seasonally adjusted series (`stlf`), or
+(ii) a dynamic harmonic regression (Fourier terms with period 52.18 + ARIMA errors, Section 9.5 / 12.1).
+I compare all three on the last two years (104 weeks). For the DHR I use $K = 13$ Fourier pairs
+and ARIMA(0,1,2) errors with drift, the model found in Section 12.1.
+
+#### R
+
+```{r ex2c, cache=TRUE}
+g_tr <- subset(gasoline, end = length(gasoline) - 104)
+g_te <- subset(gasoline, start = length(gasoline) - 103)
+f_tbats <- forecast(tbats(g_tr), h = 104)
+f_stl   <- stlf(g_tr, h = 104)
+f_dhr   <- forecast(Arima(g_tr, order = c(0, 1, 2), include.drift = TRUE, xreg = fourier(g_tr, K = 13)),
+                    xreg = fourier(g_tr, K = 13, h = 104))
+rbind(TBATS = accuracy(f_tbats, g_te)["Test set", c("RMSE", "MAE", "MAPE", "MASE")],
+      `STL + ETS` = accuracy(f_stl, g_te)["Test set", c("RMSE", "MAE", "MAPE", "MASE")],
+      DHR = accuracy(f_dhr, g_te)["Test set", c("RMSE", "MAE", "MAPE", "MASE")])
+```
+
+#### Python
+
+```{python ex2c-py}
+from statsforecast.models import ARIMA
+g_tr, g_te = gas.iloc[:-104], gas.iloc[-104:]
+g_tr.attrs = dict(gas.attrs)
+m = gas.attrs["frequency"]
+acc = lambda f: fpp.accuracy(np.asarray(f), g_te, train=g_tr, m=52).loc["Test set", ["RMSE", "MAE", "MAPE", "MASE"]]
+f_tbats = AutoTBATS(season_length=[52]).fit(g_tr.to_numpy()).predict(h=104)["mean"]
+f_stl = c11.stlf(g_tr, h=104, periods=[52]).mean
+X = c11.fourier(len(g_tr), m, 13)
+f_dhr = ARIMA(order=(0, 1, 2), include_drift=True).fit(g_tr.to_numpy(), X=X.to_numpy()).predict(
+    h=104, X=c11.fourier(len(g_tr), m, 13, h=104).to_numpy())["mean"]
+pd.DataFrame({"TBATS": acc(f_tbats), "STL + ETS": acc(f_stl), "DHR": acc(f_dhr)}).T.round(3)
+```
+
+**Answer (c).** All three approaches give very similar two-year forecasts (as the book notes in
+Section 12.1). STL + ETS or TBATS are preferable if the seasonal pattern changes over time; DHR is
+preferable if useful covariates (e.g. prices, holidays) are available, because they can be added as
+regressors. ETS or seasonal ARIMA on their own are not suitable: the period (52.18) is large and
+non-integer.
+
+# Exercise 3 — Experimenting with `nnetar()`
+
+*Experiment with using `nnetar()` on your retail data and other data we have considered in
+previous chapters.*
+
+I compare NNAR with ETS and ARIMA on held-out data for: my retail series (last 3 years),
+the annual Canadian lynx trappings `lynx` (last 10 years; a classic nonlinear, asymmetric cycle),
+and quarterly beer production `ausbeer` (last 3 years).
+
+### NNAR vs ETS vs ARIMA {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3, cache=TRUE}
+set.seed(42)
+compare <- function(y, h, lambda = NULL) {
+  tr <- subset(y, end = length(y) - h); te <- subset(y, start = length(y) - h + 1)
+  nn <- nnetar(tr, lambda = lambda)
+  out <- rbind(NNAR  = accuracy(forecast(nn, h = h), te)["Test set", c("RMSE", "MAE", "MASE")],
+               ETS   = accuracy(forecast(ets(tr), h = h), te)["Test set", c("RMSE", "MAE", "MASE")],
+               ARIMA = accuracy(forecast(auto.arima(tr, lambda = lambda), h = h), te)["Test set", c("RMSE", "MAE", "MASE")])
+  rownames(out) <- c(paste0("NNAR [", nn$method, "]"), "ETS", "ARIMA")
+  round(out, 3)
+}
+compare(lynx, 10, lambda = 0)
+compare(ausbeer, 12)
+```
+
+```{r ex3-retail, eval=has_retail}
+compare(myts, 36, lambda = 0)
+fit_nn_retail <- nnetar(myts, lambda = 0)
+autoplot(forecast(fit_nn_retail, h = 36, PI = TRUE, npaths = 200))
+```
+
+#### Python
+
+```{python ex3-py}
+from statsforecast.models import AutoETS, AutoARIMA
+def compare(y, h, lambda_=None, seed=42):
+    tr, te = y.iloc[:-h], y.iloc[-h:]
+    tr.attrs = dict(y.attrs)
+    m = int(round(fpp.frequency(y)))
+    nn = c11.NNAR(lambda_=lambda_, seed=seed).fit(tr)
+    z = np.log(tr.to_numpy()) if lambda_ == 0 else tr.to_numpy()
+    ar = AutoARIMA(season_length=max(m, 1)).fit(z).predict(h=h)["mean"]
+    ar = np.exp(ar) if lambda_ == 0 else ar
+    acc = lambda f: fpp.accuracy(np.asarray(f), te, train=tr).loc["Test set", ["RMSE", "MAE", "MASE"]]
+    return pd.DataFrame({f"NNAR [{nn.method}]": acc(nn.forecast(h).mean),
+                         "ETS": acc(AutoETS(season_length=max(m, 1)).fit(tr.to_numpy()).predict(h=h)["mean"]),
+                         "ARIMA": acc(ar)}).T.round(3)
+print(compare(fpp.load("lynx"), 10, lambda_=0))
+print(compare(fpp.load("ausbeer"), 12))
+if has_retail:
+    print(compare(myts, 36, lambda_=0))
+    nn_r = c11.NNAR(lambda_=0, seed=42).fit(myts)
+    ax_ = fpp.plot_forecast(nn_r.forecast(36, PI=True, npaths=200))
+    plt.show()
+```
+
+**Answer.** NNAR shines on series with **nonlinear, asymmetric cycles** such as `lynx`, where it
+captures the sharp peaks and slow declines that linear models smooth out. On smooth seasonal
+series (`ausbeer`, retail) it is usually no better — and often worse — than ETS or ARIMA: it
+needs a lot of data, its results vary with the random starting weights, and it has no natural
+prediction intervals (they must be simulated). This matches the book's further-reading note that
+neural networks for single time series have not tended to produce good forecasts.
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts. <https://otexts.com/fpp2/>*
