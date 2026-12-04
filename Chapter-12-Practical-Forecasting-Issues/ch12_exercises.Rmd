@@ -1,0 +1,244 @@
+---
+title: "Chapter 12 — Practice problems (my own)"
+subtitle: "Applying the practical issues of Chapter 12 · Forecasting: Principles and Practice (2nd ed.) · R and Python"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch11 as c11
+import fpp_ch12 as c12
+from statsforecast.models import AutoETS, AutoARIMA
+ax_ = plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+```
+
+> **Note.** Chapter 12 of *Forecasting: Principles and Practice* (2nd ed., Hyndman &
+> Athanasopoulos, <https://otexts.com/fpp2/>) has **no exercise section**. These practice
+> problems are **my own**, written to apply each practical issue from the chapter to datasets
+> from the book's R packages. They are not the authors' exercises.
+
+# Practice 1 — Croston vs. simple benchmarks for intermittent demand
+
+*For `productC`, hold out the last 12 months. Compare Croston's method with α = 0.1 and α = 0.3,
+the mean method and the naïve method using MAE. Which works best, and why?*
+
+### Solution {.tabset .tabset-pills}
+
+#### R
+
+```{r p1}
+tr <- subset(productC, end = length(productC) - 12); te <- subset(productC, start = length(productC) - 11)
+mae <- function(f) mean(abs(te - f))
+c(croston_0.1 = mae(croston(tr, h = 12, alpha = 0.1)$mean),
+  croston_0.3 = mae(croston(tr, h = 12, alpha = 0.3)$mean),
+  mean        = mae(meanf(tr, h = 12)$mean),
+  naive       = mae(naive(tr, h = 12)$mean))
+```
+
+#### Python
+
+```{python p1-py}
+prodC = fpp.load("productC")
+tr, te = prodC.iloc[:-12], prodC.iloc[-12:]; tr.attrs = dict(prodC.attrs)
+mae = lambda f: float(np.mean(np.abs(te.to_numpy() - np.asarray(f))))
+pd.Series({"croston_0.1": mae(c12.croston(tr, 12, alpha=0.1).mean),
+           "croston_0.3": mae(c12.croston(tr, 12, alpha=0.3).mean),
+           "mean": mae(np.repeat(tr.mean(), 12)),
+           "naive": mae(np.repeat(tr.iloc[-1], 12))}).round(4)
+```
+
+**Answer.** Croston (α = 0.1) and the mean give a small constant "demand rate" (about one unit a month)
+with similar MAE; a larger α reacts faster to recent demand and does worse here. The naïve method has
+the lowest MAE only because the last training value was 0 and most test months are 0 — with many
+zeros, MAE is minimised by forecasting zero. That is a reminder that point-accuracy measures are awkward
+for small counts: a "forecast" of zero demand is useless for stock planning.
+
+# Practice 2 — Keeping forecasts positive
+
+*Fit ETS(A,A,N) to `eggs` with and without a log transformation and forecast 50 years ahead.
+How many point forecasts / lower 95% limits are negative in each case?*
+
+### Solution {.tabset .tabset-pills}
+
+#### R
+
+```{r p2}
+f_raw <- forecast(ets(eggs, model = "AAN", damped = FALSE), h = 50)
+f_log <- forecast(ets(eggs, model = "AAN", damped = FALSE, lambda = 0), h = 50, biasadj = TRUE)
+c(raw_negative_means = sum(f_raw$mean < 0), raw_negative_lower95 = sum(f_raw$lower[, 2] < 0),
+  log_negative_means = sum(f_log$mean < 0), log_negative_lower95 = sum(f_log$lower[, 2] < 0))
+```
+
+#### Python
+
+```{python p2-py}
+eggs = fpp.load("eggs")
+raw = AutoETS(season_length=1, model="AAN", damped=False).fit(eggs.to_numpy()).predict(h=50, level=[95])
+lg = AutoETS(season_length=1, model="AAN", damped=False).fit(np.log(eggs.to_numpy())).predict(h=50, level=[95])
+print({"raw_negative_means": int((raw["mean"] < 0).sum()), "raw_negative_lower95": int((raw["lo-95"] < 0).sum()),
+       "log_negative_means": int((np.exp(lg["mean"]) < 0).sum()), "log_negative_lower95": int((np.exp(lg["lo-95"]) < 0).sum())})
+```
+
+**Answer.** The untransformed model extrapolates the downward trend below zero; on the log scale
+every forecast and interval limit is positive by construction.
+
+# Practice 3 — Combining forecasts for `a10`
+
+*Hold out the last 3 years of the monthly anti-diabetic drug sales `a10`. Compare ETS,
+ARIMA (log), STL-ETS (log) and their simple average using RMSE.*
+
+### Solution {.tabset .tabset-pills}
+
+#### R
+
+```{r p3}
+tr <- window(a10, end = c(2005, 6)); te <- window(a10, start = c(2005, 7)); h <- length(te)
+f_ets <- forecast(ets(tr), h = h)$mean
+f_ari <- forecast(auto.arima(tr, lambda = 0, biasadj = TRUE), h = h)$mean
+f_stl <- stlf(tr, lambda = 0, biasadj = TRUE, h = h)$mean
+rmse <- function(f) sqrt(mean((te - f)^2))
+round(c(ETS = rmse(f_ets), ARIMA = rmse(f_ari), STL = rmse(f_stl), Combination = rmse((f_ets + f_ari + f_stl) / 3)), 3)
+```
+
+#### Python
+
+```{python p3-py}
+a10 = fpp.load("a10")
+tr, te = fpp.window(a10, end=(2005, 6)), fpp.window(a10, start=(2005, 7)); h = len(te)
+f_ets = AutoETS(season_length=12).fit(tr.to_numpy()).predict(h=h)["mean"]
+f_ari = c11.sf_to_forecast(tr, AutoARIMA(season_length=12).fit(np.log(tr.to_numpy())).predict(h=h, level=[95]),
+                           "ARIMA", level=(95,), lambda_=0, biasadj=True).mean.to_numpy()
+f_stl = c11.stlf(tr, h=h, lambda_=0, biasadj=True).mean.to_numpy()
+rmse = lambda f: float(np.sqrt(np.mean((te.to_numpy() - f) ** 2)))
+pd.Series({"ETS": rmse(f_ets), "ARIMA": rmse(f_ari), "STL": rmse(f_stl),
+           "Combination": rmse((f_ets + f_ari + f_stl) / 3)}).round(3)
+```
+
+**Answer.** Here STL-ETS is best and ETS worst; the combination sits between them, much better than
+the worst method. Combining is a safe choice when we don't know in advance which method will win.
+
+# Practice 4 — Backcasting quarterly beer production
+
+*Backcast the first two years (1956–1957) of `ausbeer` from the data 1958 onwards with ARIMA and
+ETS models fitted to the reversed series. Which backcast is closer to the truth?*
+
+### Solution {.tabset .tabset-pills}
+
+#### R
+
+```{r p4}
+reverse_ts <- function(y) ts(rev(y), start = tsp(y)[1L], frequency = frequency(y))
+y_after <- window(ausbeer, start = 1958); truth <- window(ausbeer, end = c(1957, 4))
+bc_arima <- rev(forecast(auto.arima(reverse_ts(y_after)), h = 8)$mean)
+bc_ets   <- rev(forecast(ets(reverse_ts(y_after)), h = 8)$mean)
+round(rbind(truth = as.numeric(truth), ARIMA = bc_arima, ETS = bc_ets), 1)
+c(MAE_ARIMA = mean(abs(truth - bc_arima)), MAE_ETS = mean(abs(truth - bc_ets)))
+```
+
+#### Python
+
+```{python p4-py}
+beer = fpp.load("ausbeer")
+y_after, truth = fpp.window(beer, start=1958), fpp.window(beer, end=(1957, 4))
+rev = y_after.to_numpy()[::-1]
+bc_arima = AutoARIMA(season_length=4).fit(rev).predict(h=8)["mean"][::-1]
+bc_ets = AutoETS(season_length=4).fit(rev).predict(h=8)["mean"][::-1]
+print(pd.DataFrame({"truth": truth.to_numpy(), "ARIMA": bc_arima, "ETS": bc_ets}).round(1).T)
+print({"MAE_ARIMA": float(np.mean(np.abs(truth.to_numpy() - bc_arima))),
+       "MAE_ETS": float(np.mean(np.abs(truth.to_numpy() - bc_ets)))})
+```
+
+**Answer.** Both backcasts reproduce the quarterly pattern closely (MAE of 8–9 megalitres on values
+around 210–320); ARIMA is slightly better. Backcasting assumes the process looks the same in reverse,
+which is only approximately true, so errors grow the further back we go.
+
+# Practice 5 — Interpolating seasonal missing values
+
+*Delete 10% of the observations of `a10` at random (seed 1), interpolate them with `na.interp()`
+(seasonal method) and with plain linear interpolation, and compare the errors against the true values.*
+
+### Solution {.tabset .tabset-pills}
+
+#### R
+
+```{r p5}
+set.seed(1)
+miss <- sort(sample(13:(length(a10) - 12), round(0.1 * length(a10))))
+a10_na <- a10; a10_na[miss] <- NA
+seasonal_fill <- na.interp(a10_na)
+linear_fill   <- na.interp(a10_na, linear = TRUE)
+c(MAE_seasonal = mean(abs(seasonal_fill[miss] - a10[miss])),
+  MAE_linear   = mean(abs(linear_fill[miss] - a10[miss])))
+autoplot(a10_na) + autolayer(seasonal_fill, series = "na.interp (seasonal)") + ylab("$ million")
+```
+
+#### Python
+
+```{python p5-py}
+a10 = fpp.load("a10")
+rng = np.random.default_rng(1)
+miss = np.sort(rng.choice(np.arange(12, len(a10) - 12), size=round(0.1 * len(a10)), replace=False))
+a10_na = a10.copy(); a10_na.iloc[miss] = np.nan; a10_na.attrs = dict(a10.attrs)
+seasonal_fill = c12.na_interp(a10_na)
+linear_fill = c12.na_interp(a10_na, linear=True)
+truth = a10.to_numpy()[miss]
+print({"MAE_seasonal": float(np.mean(np.abs(seasonal_fill.to_numpy()[miss] - truth))),
+       "MAE_linear": float(np.mean(np.abs(linear_fill.to_numpy()[miss] - truth)))})
+t = fpp.ts_time(a10)
+ax_ = plt.plot(t, seasonal_fill.to_numpy(), color="red", lw=0.8, label="na_interp (seasonal)")
+ax_ = plt.plot(t, a10_na.to_numpy(), color="black", lw=1, label="with gaps")
+ax_ = plt.legend()
+plt.show()
+```
+
+**Answer.** For strongly seasonal data the STL-based interpolation is far more accurate than straight
+lines, which cut through the seasonal peaks and troughs. *(The random gaps differ between R and Python
+because the random number generators differ.)*
+
+# Practice 6 — Detecting a planted outlier
+
+*Add 150 to the `ausbeer` value for 1990 Q2 and check whether `tsoutliers()` finds it and what
+replacement it suggests.*
+
+### Solution {.tabset .tabset-pills}
+
+#### R
+
+```{r p6}
+beer_bad <- ausbeer
+pos <- which(abs(time(ausbeer) - (1990 + 1 / 4)) < 1e-8)
+beer_bad[pos] <- beer_bad[pos] + 150
+out <- tsoutliers(beer_bad)
+out
+c(position_planted = pos, true_value = ausbeer[pos])
+```
+
+#### Python
+
+```{python p6-py}
+beer_bad = beer.copy(); beer_bad.attrs = dict(beer.attrs)
+pos = int(np.flatnonzero(np.isclose(fpp.ts_time(beer), 1990.25))[0])
+beer_bad.iloc[pos] += 150
+out = c12.tsoutliers(beer_bad)
+print({"index (1-based)": (out["index"] + 1).tolist(), "replacements": out["replacements"].round(1).tolist(),
+       "position_planted": pos + 1, "true_value": float(beer.iloc[pos])})
+```
+
+**Answer.** The planted value (observation 138) is flagged and the suggested replacement (≈ 434) is close
+to the true value (441). `tsoutliers()` also flags observation 101 (1981 Q1), a genuinely unusual
+quarter in the original data — a reminder to inspect flagged points rather than replace them blindly.

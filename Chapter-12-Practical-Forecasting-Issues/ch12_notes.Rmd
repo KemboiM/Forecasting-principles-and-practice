@@ -1,0 +1,781 @@
+---
+title: "Chapter 12 — Some practical forecasting issues"
+subtitle: "Study notes in R and Python · Forecasting: Principles and Practice (2nd ed.)"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: false
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch11 as c11
+import fpp_ch12 as c12
+ax_ = plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+```
+
+> **Acknowledgement.** These are my personal study notes for **Chapter 12** of
+> *Forecasting: Principles and Practice* (2nd ed.) by **Rob J Hyndman and George
+> Athanasopoulos** (OTexts, 2018, <https://otexts.com/fpp2/>). I follow the authors'
+> teaching section by section; the ideas, structure, datasets and examples are theirs.
+> The explanations are summarised in my own words, and every code step is shown twice:
+> **R** (as in the book) and **Python** (my translation).
+
+# Learning goals
+
+A grab-bag of real-world problems and how to deal with them: weekly/daily/sub-daily data,
+counts, forecasts that must stay within limits, combining forecasts, intervals for
+aggregates, backcasting, very short and very long series, forecasting on training/test sets,
+and missing values and outliers.
+
+# 12.1 Weekly, daily and sub-daily data
+
+## Weekly data
+
+The problem: the seasonal period is **large and non-integer** (on average 365.25/7 = 52.18
+weeks per year). Most methods need an integer period, and even with 52 they handle such a long
+period badly. Options:
+
+1. **STL decomposition + a non-seasonal method** for the seasonally adjusted data (`stlf`).
+2. **Dynamic harmonic regression** — Fourier terms with period 52.18 + ARIMA errors; choose the
+   number of Fourier pairs $K$ by AICc.
+3. **TBATS** (Section 11.1; Exercise 11.2).
+
+Example: US finished motor gasoline product supplied (million barrels/day), weekly, Feb 1991 – Jan 2017.
+
+### STL + ETS forecasts (Figure 12.1) {.tabset .tabset-pills}
+
+#### R
+
+```{r gas-stlf}
+fc_gas_stl <- gasoline %>% stlf()
+fc_gas_stl$method
+autoplot(fc_gas_stl)
+```
+
+#### Python
+
+```{python gas-stlf-py}
+gas = fpp.load("gasoline")
+print("frequency:", round(gas.attrs["frequency"], 4))
+# statsmodels' STL needs an integer period -> 52 (R's stl uses the 52.18 frequency directly)
+fc_gas_stl = c11.stlf(gas, periods=[52], h=104)
+print(fc_gas_stl.method)
+ax_ = fpp.plot_forecast(fc_gas_stl)
+plt.show()
+```
+
+### Dynamic harmonic regression: choosing K by AICc (Figure 12.2) {.tabset .tabset-pills}
+
+The book's code searches $K = 1, \dots, 25$ with `auto.arima()` for every $K$:
+
+```r
+bestfit <- list(aicc = Inf)
+for (K in seq(25)) {
+  fit <- auto.arima(gasoline, xreg = fourier(gasoline, K = K), seasonal = FALSE)
+  if (fit[["aicc"]] < bestfit[["aicc"]]) { bestfit <- fit; bestK <- K }
+}
+```
+
+That takes ~15 minutes, so I run a faster version: choose $K$ by AICc with the ARIMA(0,1,2)
++ drift errors the book reports, then let `auto.arima()` choose the error model once at that $K$.
+Both languages pick **K = 13** (26 Fourier terms), as in the book.
+
+#### R
+
+```{r gas-dhr, cache=TRUE}
+aicc <- sapply(1:25, function(K)
+  Arima(gasoline, order = c(0, 1, 2), include.drift = TRUE, xreg = fourier(gasoline, K = K))$aicc)
+bestK <- which.min(aicc); bestK
+bestfit <- auto.arima(gasoline, xreg = fourier(gasoline, K = bestK), seasonal = FALSE)
+bestfit
+fc_gas_dhr <- forecast(bestfit, xreg = fourier(gasoline, K = bestK, h = 104))
+autoplot(fc_gas_dhr)
+```
+
+#### Python
+
+```{python gas-dhr-py}
+from statsforecast.models import ARIMA, AutoARIMA
+from statsforecast.arima import arima_string
+m = gas.attrs["frequency"]
+aicc = {K: ARIMA(order=(0, 1, 2), include_drift=True).fit(
+            gas.to_numpy(), X=c11.fourier(len(gas), m, K).to_numpy()).model_["aicc"] for K in range(1, 26)}
+bestK = min(aicc, key=aicc.get); print("best K:", bestK)
+bestfit = AutoARIMA(seasonal=False).fit(gas.to_numpy(), X=c11.fourier(len(gas), m, bestK).to_numpy())
+print(arima_string(bestfit.model_))
+fc_gas_dhr = c11.sf_to_forecast(gas, bestfit.predict(h=104, X=c11.fourier(len(gas), m, bestK, h=104).to_numpy(),
+                                                     level=[80, 95]), arima_string(bestfit.model_))
+ax_ = fpp.plot_forecast(fc_gas_dhr)
+plt.show()
+```
+
+The model is $y_t = bt + \sum_{j=1}^{13}[\alpha_j\sin(2\pi jt/52.18) + \beta_j\cos(2\pi jt/52.18)] + \eta_t$
+with ARIMA errors $\eta_t$; because $\eta_t$ is non-stationary the model is estimated on differences.
+26 parameters for the seasonality is a lot, but the AICc wants them.
+
+**Which to use?** STL or TBATS when the seasonality changes over time; DHR when there are
+useful covariates (they can be added as regressors).
+
+## Daily and sub-daily data
+
+These usually have **multiple seasonal patterns** (Section 11.1). A short series may only show
+one (then ETS/seasonal ARIMA work); longer ones need STL, DHR or TBATS. None of these capture
+**moving holidays** (Easter, Chinese New Year, Eid): use **dummy variables** in a dynamic regression
+model — the only one of our models that allows covariates.
+
+# 12.2 Time series of counts
+
+Our methods assume continuous data. With large counts that doesn't matter; with **small counts**
+(0, 1, 2, …) it does. Proper count models are beyond the book, but one simple method is widely used:
+
+**Croston's method.** Split the series into the non-zero **demands** $q_i$ and the
+**inter-arrival times** $a_i$ (periods between demands). Apply SES to each (same $\alpha$,
+default 0.1, initial value = first observation):
+$\hat q_{i+1|i} = (1-\alpha)\hat q_{i|i-1} + \alpha q_i$, $\hat a_{i+1|i} = (1-\alpha)\hat a_{i|i-1} + \alpha a_i$,
+and forecast $\hat y_{T+h|T} = \hat q_{j+1|j}/\hat a_{j+1|j}$. There's no statistical model behind it,
+so no prediction intervals.
+
+### Croston's method on lubricant sales (`productC`) {.tabset .tabset-pills}
+
+#### R
+
+```{r croston}
+productC
+fc_cr <- productC %>% croston()
+fc_cr$mean[1]          # demand 2.750 / inter-arrival 2.793 = 0.985
+c(demand = fc_cr$model$demand$mean[1], interval = fc_cr$model$period$mean[1])
+autoplot(fc_cr)
+```
+
+#### Python
+
+```{python croston-py}
+prodC = fpp.load("productC")
+fc_cr = c12.croston(prodC)
+print("Croston forecast:", round(fc_cr.mean.iloc[0], 4))
+# the same method in statsforecast
+from statsforecast.models import CrostonClassic
+print("statsforecast CrostonClassic:", CrostonClassic().fit(prodC.to_numpy()).predict(h=1)["mean"])
+ax_ = fpp.plot_forecast(fc_cr, show_pi=False)
+plt.show()
+```
+
+*(statsforecast's `CrostonClassic` initialises the two SES recursions differently, so its value is
+slightly different from R's 0.985; `fpp_ch12.croston` reproduces R exactly.)*
+
+# 12.3 Ensuring forecasts stay within limits
+
+* **Positive forecasts**: model the log (Box-Cox $\lambda = 0$).
+* **Forecasts within $[a, b]$**: use the **scaled logit** $y = \log\frac{x-a}{b-x}$, model $y$, and
+  back-transform with $x = \frac{(b-a)e^y}{1+e^y} + a$.
+
+### Positive forecasts for egg prices (Figure 12.3) {.tabset .tabset-pills}
+
+#### R
+
+```{r eggs-log}
+eggs %>% ets(model = "AAN", damped = FALSE, lambda = 0) %>%
+  forecast(h = 50, biasadj = TRUE) %>% autoplot()
+```
+
+#### Python
+
+```{python eggs-log-py}
+from statsforecast.models import AutoETS
+eggs = fpp.load("eggs")
+p = AutoETS(season_length=1, model="AAN", damped=False).fit(np.log(eggs.to_numpy())).predict(h=50, level=[80, 95])
+fc_eggs = c11.sf_to_forecast(eggs, p, "ETS(A,A,N) on log(eggs), bias-adjusted", lambda_=0, biasadj=True)
+ax_ = fpp.plot_forecast(fc_eggs)
+plt.show()
+```
+
+### Forecasts constrained to (50, 400) (Figure 12.4) {.tabset .tabset-pills}
+
+#### R
+
+```{r eggs-logit}
+a <- 50; b <- 400
+fit_logit <- log((eggs - a) / (b - eggs)) %>% ets(model = "AAN", damped = FALSE)
+fc <- forecast(fit_logit, h = 50)
+fc[["mean"]]  <- (b - a) * exp(fc[["mean"]])  / (1 + exp(fc[["mean"]]))  + a
+fc[["lower"]] <- (b - a) * exp(fc[["lower"]]) / (1 + exp(fc[["lower"]])) + a
+fc[["upper"]] <- (b - a) * exp(fc[["upper"]]) / (1 + exp(fc[["upper"]])) + a
+fc[["x"]] <- eggs
+autoplot(fc)
+```
+
+#### Python
+
+```{python eggs-logit-py}
+a, b = 50, 400
+p = AutoETS(season_length=1, model="AAN", damped=False).fit(c12.scaled_logit(eggs, a, b)).predict(h=50, level=[80, 95])
+p = {k: c12.inv_scaled_logit(v, a, b) for k, v in p.items()}
+fc_logit = c11.sf_to_forecast(eggs, p, "ETS(A,A,N) on scaled logit")
+ax_ = fpp.plot_forecast(fc_logit)
+plt.show()
+```
+
+No bias adjustment is used here, so the back-transformed forecasts are medians. The intervals
+above 400 get very narrow because of the artificial upper limit.
+
+# 12.4 Forecast combinations
+
+Averaging forecasts from different methods often **improves accuracy** (Bates & Granger 1969;
+Clemen 1989) — even a simple average is hard to beat. Example: Australian monthly expenditure
+on eating out (`auscafe`), the last 5 years held out, five methods and their simple average.
+
+### Five methods and their average (Figure 12.5) {.tabset .tabset-pills}
+
+#### R
+
+```{r combination, cache=TRUE}
+set.seed(2018)
+train <- window(auscafe, end = c(2012, 9))
+h <- length(auscafe) - length(train)
+ETS   <- forecast(ets(train), h = h)
+ARIMA <- forecast(auto.arima(train, lambda = 0, biasadj = TRUE), h = h)
+STL   <- stlf(train, lambda = 0, h = h, biasadj = TRUE)
+NNAR  <- forecast(nnetar(train), h = h)
+TBATS <- forecast(tbats(train, biasadj = TRUE), h = h)
+Combination <- (ETS[["mean"]] + ARIMA[["mean"]] + STL[["mean"]] + NNAR[["mean"]] + TBATS[["mean"]]) / 5
+autoplot(auscafe) +
+  autolayer(ETS, series = "ETS", PI = FALSE) + autolayer(ARIMA, series = "ARIMA", PI = FALSE) +
+  autolayer(STL, series = "STL", PI = FALSE) + autolayer(NNAR, series = "NNAR", PI = FALSE) +
+  autolayer(TBATS, series = "TBATS", PI = FALSE) + autolayer(Combination, series = "Combination") +
+  xlab("Year") + ylab("$ billion") + ggtitle("Australian monthly expenditure on eating out")
+comb_r <- c(ETS = accuracy(ETS, auscafe)["Test set", "RMSE"],
+            ARIMA = accuracy(ARIMA, auscafe)["Test set", "RMSE"],
+            `STL-ETS` = accuracy(STL, auscafe)["Test set", "RMSE"],
+            NNAR = accuracy(NNAR, auscafe)["Test set", "RMSE"],
+            TBATS = accuracy(TBATS, auscafe)["Test set", "RMSE"],
+            Combination = accuracy(Combination, auscafe)["Test set", "RMSE"])
+round(comb_r, 4)
+```
+
+#### Python
+
+```{python combination-py}
+from statsforecast.models import AutoETS, AutoARIMA, AutoTBATS
+cafe = fpp.load("auscafe")
+train = fpp.window(cafe, end=(2012, 9)); test = fpp.window(cafe, start=(2012, 10)); h = len(test)
+y = train.to_numpy()
+fcs = {
+    "ETS": AutoETS(season_length=12).fit(y).predict(h=h)["mean"],
+    "ARIMA": c11.sf_to_forecast(train, AutoARIMA(season_length=12).fit(np.log(y)).predict(h=h, level=[95]),
+                                "ARIMA", level=(95,), lambda_=0, biasadj=True).mean.to_numpy(),
+    "STL-ETS": c11.stlf(train, h=h, lambda_=0, biasadj=True).mean.to_numpy(),
+    "NNAR": c11.NNAR(seed=2018).fit(train).forecast(h).mean.to_numpy(),
+    "TBATS": AutoTBATS(season_length=[12]).fit(y).predict(h=h)["mean"],
+}
+fcs["Combination"] = np.mean([fcs[k] for k in ["ETS", "ARIMA", "STL-ETS", "NNAR", "TBATS"]], axis=0)
+t = fpp.ts_time(cafe); tf = fpp.ts_time(test)
+ax_ = plt.plot(t, cafe.to_numpy(), color="black", lw=0.8)
+for k, v in fcs.items():
+    ax_ = plt.plot(tf, v, lw=2 if k == "Combination" else 1, label=k)
+ax_ = plt.xlim(2005, 2018)
+ax_ = plt.legend()
+ax_ = plt.title("Australian monthly expenditure on eating out")
+plt.show()
+comb_py = pd.Series({k: fpp.accuracy(v, test, train=train).loc["Test set", "RMSE"] for k, v in fcs.items()})
+comb_py.round(4)
+```
+
+The combination is close to the best single method — and we wouldn't have known in advance
+which single method would be best. That's the point of combining.
+
+# 12.5 Prediction intervals for aggregates
+
+Often we want the forecast of a **sum** — e.g. total sales over the next 6 months from a monthly
+model. The point forecast of the sum is the sum of the point forecasts, but the **interval** can't be
+obtained by adding interval limits, because the forecast errors are correlated. Easy solution:
+**simulate** many future sample paths, sum each one, and take quantiles.
+
+### Six-month total of Australian gas production {.tabset .tabset-pills}
+
+#### R
+
+```{r aggregate}
+set.seed(2018)
+fit <- ets(gas / 1000)
+fit$method
+fc <- forecast(fit, h = 6)
+nsim <- 10000; h <- 6
+sim <- numeric(nsim)
+for (i in seq_len(nsim)) sim[i] <- sum(simulate(fit, future = TRUE, nsim = h))
+c(mean_of_simulated_totals = mean(sim), sum_of_point_forecasts = sum(fc[["mean"]][1:6]))
+quantile(sim, prob = c(0.1, 0.9))       # 80% interval
+quantile(sim, prob = c(0.025, 0.975))   # 95% interval
+```
+
+#### Python
+
+```{python aggregate-py}
+from statsmodels.tsa.exponential_smoothing.ets import ETSModel
+gasp = fpp.load("gas") / 1000
+gasp.attrs = {"frequency": 12}
+method = AutoETS(season_length=12).fit(gasp.to_numpy()).model_["method"]
+print("AutoETS chose:", method)
+res = ETSModel(gasp.to_numpy(), **c11.ets_spec(method, 12)).fit(disp=False)
+np.random.seed(2018)
+paths = res.simulate(6, anchor="end", repetitions=10000)      # 6 x 10000 future sample paths
+sim = np.asarray(paths).sum(axis=0)
+print({"mean_of_simulated_totals": sim.mean(), "sum_of_point_forecasts": res.forecast(6).sum()})
+print("80%:", np.quantile(sim, [0.1, 0.9]).round(3), " 95%:", np.quantile(sim, [0.025, 0.975]).round(3))
+```
+
+# 12.6 Backcasting
+
+To forecast **backwards in time**, reverse the series, forecast it, and reverse the forecasts.
+Example: quarterly retail trade in the Euro area (1996–2011), backcast to 1994–1995.
+
+### Backcasts from an ARIMA model (Figure 12.6) {.tabset .tabset-pills}
+
+#### R
+
+```{r backcast}
+reverse_ts <- function(y) ts(rev(y), start = tsp(y)[1L], frequency = frequency(y))
+reverse_forecast <- function(object) {
+  h <- length(object[["mean"]])
+  f <- frequency(object[["mean"]])
+  object[["x"]] <- reverse_ts(object[["x"]])
+  object[["mean"]] <- ts(rev(object[["mean"]]), end = tsp(object[["x"]])[1L] - 1 / f, frequency = f)
+  object[["lower"]] <- object[["lower"]][h:1L, ]
+  object[["upper"]] <- object[["upper"]][h:1L, ]
+  return(object)
+}
+bc <- euretail %>% reverse_ts() %>% auto.arima() %>% forecast() %>% reverse_forecast()
+autoplot(bc) + ggtitle(paste("Backcasts from", bc[["method"]]))
+```
+
+#### Python
+
+```{python backcast-py}
+eu = fpp.load("euretail")
+rev = c12.reverse_ts(eu)
+mod = AutoARIMA(season_length=4).fit(rev.to_numpy())
+fc_rev = c11.sf_to_forecast(rev, mod.predict(h=8, level=[80, 95]), arima_string(mod.model_))
+bc = c12.reverse_forecast(fc_rev, eu)
+ax_ = fpp.plot_forecast(bc, title=bc.method)
+plt.show()
+```
+
+# 12.7 Very long and very short time series
+
+## Very short series
+
+There's no magic minimum (e.g. "30 observations for ARIMA" has no justification). The only
+hard limit is more observations than parameters; in practice the needed sample size grows with the
+number of parameters and the noise. With short series a test set is rarely possible, so the
+**AICc** — a proxy for one-step out-of-sample MSE — is especially useful, and it tends to choose
+**very simple models**. For the 144 M1-competition series with fewer than 20 observations,
+`auto.arima()` chose: 54 with 0 parameters, 73 with 1, 15 with 2, 2 with 3.
+
+### Number of ARIMA parameters chosen for short M1 series {.tabset .tabset-pills}
+
+#### R
+
+```{r m1-short, cache=TRUE}
+if (requireNamespace("Mcomp", quietly = TRUE)) {
+  library(Mcomp); library(purrr)
+  n <- map_int(M1, function(x) length(x[["x"]]))
+  M1[n < 20] %>% map_int(function(u) u[["x"]] %>% auto.arima() %>% coefficients() %>% length()) %>% table()
+} else message("install.packages('Mcomp') to run this chunk")
+```
+
+#### Python
+
+```{python m1-short-py}
+m1 = pd.read_csv("m1_short_series.csv")      # exported from Mcomp by export_m1_short.R
+counts = []
+for sid, g in m1.groupby("id", sort=False):
+    f = int(g["frequency"].iloc[0])
+    try:
+        mod = AutoARIMA(season_length=f).fit(g["value"].to_numpy(dtype=float))
+        counts.append(len(mod.model_["coef"]))
+    except Exception:
+        counts.append(np.nan)
+pd.Series(counts).value_counts().sort_index()
+```
+
+*(statsforecast's AutoARIMA is a port of `auto.arima()` but its defaults and search differ
+slightly, so the counts differ a little — the message is the same: short series get very simple models.)*
+
+## Very long series
+
+Real data don't come from our models; with lots of data the mismatch shows, and optimisation gets slow.
+Better: let the model **change over time** (ETS and differenced ARIMA do this; dynamic regression
+does not). If only short-term forecasts are needed, simply **fit to the most recent data** — e.g.
+for the 26 years of weekly gasoline data, use only the last few years.
+
+### Fit only the recent data {.tabset .tabset-pills}
+
+#### R
+
+```{r long-recent}
+gas_recent <- window(gasoline, start = 2011)
+fit_recent <- auto.arima(gas_recent, xreg = fourier(gas_recent, K = 6), seasonal = FALSE)
+autoplot(forecast(fit_recent, xreg = fourier(gas_recent, K = 6, h = 52)))
+```
+
+#### Python
+
+```{python long-recent-py}
+gas_recent = fpp.window(gas, start=2011)
+X = c11.fourier(len(gas_recent), m, 6)
+mod = AutoARIMA(seasonal=False).fit(gas_recent.to_numpy(), X=X.to_numpy())
+fc = c11.sf_to_forecast(gas_recent, mod.predict(h=52, X=c11.fourier(len(gas_recent), m, 6, h=52).to_numpy(),
+                                                level=[80, 95]), arima_string(mod.model_))
+ax_ = fpp.plot_forecast(fc)
+plt.show()
+```
+
+# 12.8 Forecasting on training and test sets
+
+Usually: one-step forecasts on the training data (fitted values) and multi-step forecasts on the
+test data. Sometimes we want the opposite.
+
+### Multi-step forecasts on the test data (Figure 12.7) {.tabset .tabset-pills}
+
+An ARIMA(2,1,1)(0,1,2)$_{12}$ model for log eating-out expenditure; last 5 years = test set.
+
+#### R
+
+```{r cafe-train}
+training <- subset(auscafe, end = length(auscafe) - 61)
+test <- subset(auscafe, start = length(auscafe) - 60)
+cafe.train <- Arima(training, order = c(2, 1, 1), seasonal = c(0, 1, 2), lambda = 0)
+cafe.train %>% forecast(h = 60) %>% autoplot() + autolayer(test)
+```
+
+#### Python
+
+```{python cafe-train-py}
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+training, test = cafe.iloc[:len(cafe) - 61], cafe.iloc[len(cafe) - 61:]
+training.attrs = dict(cafe.attrs)
+# Estimate like R's Arima (CSS-ML, statsforecast port), then load the estimates into a statsmodels
+# state-space model, which gives us h-step fitted values and apply() to new data.
+fit_sf = ARIMA(order=(2, 1, 1), seasonal_order=(0, 1, 2), season_length=12).fit(np.log(training.to_numpy()))
+params = np.r_[list(fit_sf.model_["coef"].values()), fit_sf.model_["sigma2"]]
+cafe_train = SARIMAX(np.log(training.to_numpy()), order=(2, 1, 1), seasonal_order=(0, 1, 2, 12)).smooth(params)
+print(cafe_train.params.round(4))
+pr = cafe_train.get_forecast(60)
+ci80, ci95 = pr.conf_int(alpha=0.2), pr.conf_int(alpha=0.05)
+idx = pd.period_range(training.index[-1] + 1, periods=60, freq="M")
+fc_cafe = fpp.Forecast("ARIMA(2,1,1)(0,1,2)[12]", training, pd.Series(np.exp(pr.predicted_mean), idx),
+                       pd.DataFrame({80: np.exp(ci80[:, 0]), 95: np.exp(ci95[:, 0])}, idx),
+                       pd.DataFrame({80: np.exp(ci80[:, 1]), 95: np.exp(ci95[:, 1])}, idx),
+                       pd.Series(dtype=float), pd.Series(dtype=float))
+ax = fpp.plot_forecast(fc_cafe)
+ax_ = ax.plot(fpp.ts_time(cafe)[len(cafe) - 61:], test.to_numpy(), color="C3", lw=1)
+plt.show()
+```
+
+### Multi-step forecasts on the *training* data (Figure 12.8) {.tabset .tabset-pills}
+
+`fitted(model, h = 12)` gives 12-step "fitted values": the forecast of each training observation
+made 12 periods earlier. The first few can't be computed because of the differencing.
+
+#### R
+
+```{r cafe-hfitted}
+autoplot(training, series = "Training data") +
+  autolayer(fitted(cafe.train, h = 12), series = "12-step fitted values")
+```
+
+#### Python
+
+```{python cafe-hfitted-py}
+f12 = np.exp(c12.hstep_fitted(cafe_train, 12))
+f12[:13 + 12] = np.nan      # not defined before the differencing has enough data (like R)
+t = fpp.ts_time(training)
+ax_ = plt.plot(t, training.to_numpy(), label="Training data")
+ax_ = plt.plot(t, f12, label="12-step fitted values")
+ax_ = plt.legend()
+plt.show()
+```
+
+### One-step forecasts on the test data {.tabset .tabset-pills}
+
+Test-set errors normally mix horizons 1, 2, …, 60 (with different variances). Instead we can
+compute **one-step** forecasts on the test data: keep the parameters estimated on the training
+data but use all observations before each test point. `Arima(test, model = cafe.train)` applies the
+old model to new data **without re-estimating**, so its "residuals" are one-step test-set errors
+(even though `accuracy()` labels the row "Training set").
+
+#### R
+
+```{r cafe-onestep}
+cafe.test <- Arima(test, model = cafe.train)
+accuracy(cafe.test)
+```
+
+#### Python
+
+```{python cafe-onestep-py}
+cafe_test = cafe_train.apply(np.log(test.to_numpy()))       # same parameters, new data, no re-estimation
+fitted_test = pd.Series(np.exp(cafe_test.fittedvalues), index=test.index)
+e = test - fitted_test
+e.iloc[:13] = np.nan        # the first 13 values have no proper history after differencing
+print({"RMSE": float(np.sqrt(np.nanmean(e ** 2))), "MAE": float(np.nanmean(np.abs(e))),
+       "MAPE": float(np.nanmean(np.abs(100 * e / test)))})
+```
+
+*(R includes the first 13 test observations in its summary — their "forecasts" come from a
+diffuse start; I drop them in Python, so the numbers are a little smaller.)*
+
+# 12.9 Dealing with missing values and outliers
+
+## Missing values
+
+First ask **why** values are missing: if missingness is informative (e.g. a shop closed on public
+holidays, with extra sales the next day) model it, e.g. with holiday dummies in a dynamic regression.
+If it is random:
+
+* naïve-type methods, ARIMA, dynamic regression and NNAR work with missing values;
+* `ets()`, `stlf()` and `tbats()` do not → either use only the data after the last missing value, or
+  **estimate the missing values** with `na.interp()` — linear interpolation for non-seasonal data;
+  for seasonal data, interpolate the STL seasonally adjusted series and add the seasonal component back.
+
+The `gold` data (daily morning gold prices, 1108 trading days from 1 Jan 1985) contain 34 missing values
+and one apparent error.
+
+### Interpolating missing gold prices (Figure 12.9) {.tabset .tabset-pills}
+
+#### R
+
+```{r gold-interp}
+gold2 <- na.interp(gold)
+autoplot(gold2, series = "Interpolated") + autolayer(gold, series = "Original") +
+  scale_color_manual(values = c(Interpolated = "red", Original = "gray"))
+```
+
+#### Python
+
+```{python gold-interp-py}
+gold = fpp.load("gold")
+gold2 = c12.na_interp(gold)
+t = fpp.ts_time(gold)
+ax_ = plt.plot(t, gold2.to_numpy(), color="red", label="Interpolated")
+ax_ = plt.plot(t, gold.to_numpy(), color="gray", label="Original")
+ax_ = plt.legend()
+plt.show()
+print("missing values:", int(gold.isna().sum()))
+```
+
+## Outliers
+
+Outliers may be errors or genuinely unusual. Don't remove them blindly — they may carry
+information — but if they are errors, or won't recur in the forecast period, replacing them helps.
+`tsoutliers()` fits a robust smoother (after removing strong seasonality), flags residuals beyond
+3 × IQR from the quartiles, and suggests replacements; `tsclean()` replaces outliers **and** missing values.
+
+### Finding the outlier in the gold prices {.tabset .tabset-pills}
+
+#### R
+
+```{r gold-outlier}
+tsoutliers(gold)
+gold[768:772]
+```
+
+#### Python
+
+```{python gold-outlier-py}
+out = c12.tsoutliers(gold)
+print({"index (1-based, like R)": (out["index"] + 1).tolist(), "replacements": out["replacements"].round(2).tolist()})
+print(gold.to_numpy()[767:772])
+```
+
+Day 770 is about \$100 above its neighbours — almost certainly a typing error (\$493.70 instead of \$593.70).
+
+### ETS on the cleaned series (Figure 12.10) {.tabset .tabset-pills}
+
+#### R
+
+```{r gold-clean}
+gold %>% tsclean() %>% ets() %>% forecast(h = 50) %>% autoplot()
+```
+
+#### Python
+
+```{python gold-clean-py}
+gold_clean = c12.tsclean(gold)
+p = AutoETS(season_length=1).fit(gold_clean.to_numpy())
+fc_gold = c11.sf_to_forecast(gold_clean, p.predict(h=50, level=[80, 95]), p.model_["method"])
+ax_ = fpp.plot_forecast(fc_gold)
+plt.show()
+```
+
+# Model testing — every model used in this chapter
+
+| Model(s) | Data | Test |
+|---|---|---|
+| STL + ETS, DHR (K = 13, ARIMA(0,1,2)+drift), TBATS, naïve | `gasoline` | last 104 weeks |
+| Croston, mean, naïve | `productC` | last 12 months |
+| ETS(A,A,N) on log / on scaled logit / on raw data | `eggs` | last 10 years |
+| ETS, ARIMA, STL-ETS, NNAR, TBATS, combination | `auscafe` | last 60 months (Section 12.4) |
+| ETS simulation for a 6-month total | `gas` | the 6 months after Aug 1994: is the actual total inside the 80%/95% intervals? |
+| ARIMA backcasts | `euretail` | backcast 1996–1997 from 1998–2011 |
+| ARIMA(2,1,1)(0,1,2)$_{12}$: multi-step vs one-step test errors | `auscafe` | last 61 months |
+| ETS after `tsclean()` vs after `na.interp()` only | `gold` | last 108 trading days |
+
+### Test-set accuracy {.tabset .tabset-pills}
+
+#### R
+
+```{r model-testing, cache=TRUE}
+set.seed(2018)
+acc <- function(fc, x) accuracy(fc, x)["Test set", c("RMSE", "MAE", "MASE")]
+acc_vec <- function(f, x, tr, m = frequency(tr)) {          # for plain vectors of forecasts
+  e <- as.numeric(x) - as.numeric(f)
+  scale <- mean(abs(diff(as.numeric(tr), lag = m)), na.rm = TRUE)
+  c(RMSE = sqrt(mean(e^2, na.rm = TRUE)), MAE = mean(abs(e), na.rm = TRUE), MASE = mean(abs(e), na.rm = TRUE) / scale)
+}
+res <- list()
+# gasoline
+g_tr <- subset(gasoline, end = length(gasoline) - 104); g_te <- subset(gasoline, start = length(gasoline) - 103)
+res[["gasoline: STL + ETS"]] <- acc(stlf(g_tr, h = 104), g_te)
+res[["gasoline: DHR K=13"]] <- acc(forecast(Arima(g_tr, order = c(0, 1, 2), include.drift = TRUE,
+  xreg = fourier(g_tr, K = 13)), xreg = fourier(g_tr, K = 13, h = 104)), g_te)
+res[["gasoline: TBATS"]] <- acc(forecast(tbats(g_tr), h = 104), g_te)
+res[["gasoline: naive"]] <- acc(naive(g_tr, h = 104), g_te)
+# productC
+p_tr <- subset(productC, end = length(productC) - 12); p_te <- subset(productC, start = length(productC) - 11)
+res[["productC: Croston"]] <- acc(croston(p_tr, h = 12), p_te)
+res[["productC: mean"]] <- acc(meanf(p_tr, h = 12), p_te)
+res[["productC: naive"]] <- acc(naive(p_tr, h = 12), p_te)
+# eggs
+e_tr <- window(eggs, end = 1983); e_te <- window(eggs, start = 1984)
+res[["eggs: ETS(A,A,N) log"]] <- acc(forecast(ets(e_tr, model = "AAN", damped = FALSE, lambda = 0), h = 10, biasadj = TRUE), e_te)
+fl <- forecast(ets(log((e_tr - 50) / (400 - e_tr)), model = "AAN", damped = FALSE), h = 10)
+res[["eggs: ETS(A,A,N) scaled logit"]] <- acc_vec(350 * exp(fl$mean) / (1 + exp(fl$mean)) + 50, e_te, e_tr)
+res[["eggs: ETS(A,A,N) raw"]] <- acc(forecast(ets(e_tr, model = "AAN", damped = FALSE), h = 10), e_te)
+# auscafe combination (Section 12.4)
+for (k in names(comb_r)) res[[paste("auscafe:", k)]] <- c(RMSE = comb_r[[k]], MAE = NA, MASE = NA)
+# euretail backcast
+eu_rev <- reverse_ts(window(euretail, start = 1998))
+bc_t <- reverse_forecast(forecast(auto.arima(eu_rev), h = 8))
+res[["euretail: ARIMA backcast 1996-97"]] <- acc_vec(bc_t$mean, window(euretail, end = c(1997, 4)),
+                                                    window(euretail, start = 1998))
+# auscafe one-step vs multi-step test errors
+res[["auscafe: ARIMA multi-step"]] <- acc(forecast(cafe.train, h = 61), test)
+os <- accuracy(cafe.test)["Training set", c("RMSE", "MAE", "MASE")]
+res[["auscafe: ARIMA one-step on test"]] <- os
+# gold
+gtr <- subset(gold, end = 1000); gte <- subset(gold, start = 1001)
+res[["gold: ETS after tsclean"]] <- acc(forecast(ets(tsclean(gtr)), h = 108), gte)
+res[["gold: ETS after na.interp"]] <- acc(forecast(ets(na.interp(gtr)), h = 108), gte)
+results_r <- round(do.call(rbind, res), 3)
+results_r
+# aggregate interval check: fit to Aug 1994, total of next 6 months
+gtr6 <- window(gas / 1000, end = c(1994, 8)); actual6 <- sum(window(gas / 1000, start = c(1994, 9), end = c(1995, 2)))
+fit6 <- ets(gtr6); s6 <- replicate(5000, sum(simulate(fit6, future = TRUE, nsim = 6)))
+c(actual_total = actual6, quantile(s6, c(0.025, 0.1, 0.9, 0.975)))
+```
+
+#### Python
+
+```{python model-testing-py}
+cols = ["RMSE", "MAE", "MASE"]
+def acc(f, x, tr, m=None):
+    return fpp.accuracy(np.asarray(f, dtype=float), x, train=tr, m=m).loc["Test set", cols]
+res = {}
+# gasoline
+g_tr, g_te = gas.iloc[:-104], gas.iloc[-104:]; g_tr.attrs = dict(gas.attrs)
+res["gasoline: STL + ETS"] = acc(c11.stlf(g_tr, periods=[52], h=104).mean, g_te, g_tr, 52)
+mod = ARIMA(order=(0, 1, 2), include_drift=True).fit(g_tr.to_numpy(), X=c11.fourier(len(g_tr), m, 13).to_numpy())
+res["gasoline: DHR K=13"] = acc(mod.predict(h=104, X=c11.fourier(len(g_tr), m, 13, h=104).to_numpy())["mean"], g_te, g_tr, 52)
+res["gasoline: TBATS"] = acc(AutoTBATS(season_length=[52]).fit(g_tr.to_numpy()).predict(h=104)["mean"], g_te, g_tr, 52)
+res["gasoline: naive"] = acc(np.repeat(g_tr.iloc[-1], 104), g_te, g_tr, 52)
+# productC
+p_tr, p_te = prodC.iloc[:-12], prodC.iloc[-12:]; p_tr.attrs = dict(prodC.attrs)
+res["productC: Croston"] = acc(c12.croston(p_tr, h=12).mean, p_te, p_tr)
+res["productC: mean"] = acc(np.repeat(p_tr.mean(), 12), p_te, p_tr)
+res["productC: naive"] = acc(np.repeat(p_tr.iloc[-1], 12), p_te, p_tr)
+# eggs
+e_tr, e_te = fpp.window(eggs, end=1983), fpp.window(eggs, start=1984)
+pl = AutoETS(season_length=1, model="AAN", damped=False).fit(np.log(e_tr.to_numpy())).predict(h=10, level=[95])
+res["eggs: ETS(A,A,N) log"] = acc(c11.sf_to_forecast(e_tr, pl, "", level=(95,), lambda_=0, biasadj=True).mean, e_te, e_tr)
+pg = AutoETS(season_length=1, model="AAN", damped=False).fit(c12.scaled_logit(e_tr, 50, 400)).predict(h=10)
+res["eggs: ETS(A,A,N) scaled logit"] = acc(c12.inv_scaled_logit(pg["mean"], 50, 400), e_te, e_tr)
+res["eggs: ETS(A,A,N) raw"] = acc(AutoETS(season_length=1, model="AAN", damped=False).fit(e_tr.to_numpy()).predict(h=10)["mean"], e_te, e_tr)
+# auscafe combination (Section 12.4)
+for k, v in comb_py.items():
+    res[f"auscafe: {k}"] = pd.Series({"RMSE": v, "MAE": np.nan, "MASE": np.nan})
+# euretail backcast
+eu_tr = fpp.window(eu, start=1998); eu_te = fpp.window(eu, end=(1997, 4))
+modb = AutoARIMA(season_length=4).fit(eu_tr.to_numpy()[::-1])
+res["euretail: ARIMA backcast 1996-97"] = acc(modb.predict(h=8)["mean"][::-1], eu_te, eu_tr)
+# auscafe one-step vs multi-step
+res["auscafe: ARIMA multi-step"] = acc(np.exp(cafe_train.forecast(61)), test, training)
+res["auscafe: ARIMA one-step on test"] = acc(fitted_test.where(~e.isna()), test.where(~e.isna()), training)
+# gold
+gtr, gte = gold.iloc[:1000], gold.iloc[1000:]; gtr.attrs = dict(gold.attrs)
+for lab, series in [("tsclean", c12.tsclean(gtr)), ("na.interp", c12.na_interp(gtr))]:
+    res[f"gold: ETS after {lab}"] = acc(AutoETS(season_length=1).fit(series.to_numpy()).predict(h=108)["mean"],
+                                        gte, series)
+results_py = pd.DataFrame(res).T.astype(float).round(3)
+print(results_py)
+# aggregate interval check
+g6 = fpp.load("gas") / 1000; g6.attrs = {"frequency": 12}
+gtr6 = fpp.window(g6, end=(1994, 8)); actual6 = float(fpp.window(g6, start=(1994, 9), end=(1995, 2)).sum())
+meth6 = AutoETS(season_length=12).fit(gtr6.to_numpy()).model_["method"]
+r6 = ETSModel(gtr6.to_numpy(), **c11.ets_spec(meth6, 12)).fit(disp=False)
+np.random.seed(1)
+s6 = np.asarray(r6.simulate(6, anchor="end", repetitions=5000)).sum(axis=0)
+print({"actual_total": round(actual6, 3), **dict(zip(["2.5%", "10%", "90%", "97.5%"], np.quantile(s6, [0.025, 0.1, 0.9, 0.975]).round(3)))})
+```
+
+### What the test shows
+
+* **Weekly data:** STL + ETS, DHR and TBATS give almost the same two-year accuracy (MASE ≈ 0.87–0.93)
+  and all clearly beat the naïve method — just as the book says.
+* **Counts:** on the last 12 months of `productC` the naïve method "wins" because the last observation was
+  0 and most test months are 0 — MAE rewards forecasting zero for intermittent data. Croston and the mean
+  give a sensible average demand rate (≈ 1 unit/month), which is what matters for stock planning.
+  Point-accuracy measures are a poor guide for small counts.
+* **Limits:** over the test decade 1984–93 the untransformed linear trend is actually the most accurate,
+  but over long horizons it produces impossible negative prices (practice problem 2); the log and
+  scaled-logit models keep every forecast and interval in range at the cost of a little accuracy here.
+* **Combinations:** the average of five methods has the lowest RMSE on `auscafe` in both languages,
+  even though the individual rankings differ between R and Python.
+* **Aggregates:** the actual six-month total (282.9) lies inside the simulated 80% interval.
+* **Backcasting:** the ARIMA backcasts of 1996–97 are within about 1 index point of the truth (MASE ≈ 0.69).
+* **One-step vs multi-step:** one-step test errors (RMSE ≈ 0.05) are a third of the 1–61-step errors
+  (≈ 0.18) — always say which kind of test-set error you report.
+* **Outliers:** cleaning the gold series barely changes the forecasts (the outlier is long past and ETS(A,N,N)
+  follows the latest level), but cleaning is what makes ETS usable at all on data with gaps.
+* **R vs Python:** Croston, `na.interp`, `supsmu`, `tsoutliers` and `tsclean` reproduce R exactly and the
+  K-selection for the gasoline DHR agrees (K = 13). Model-based numbers differ slightly: different
+  optimisers and model choices (e.g. auto-ETS on `auscafe`: R ETS(M,A,M) vs Python's choice), the integer
+  period 52 used by statsmodels STL / statsforecast TBATS instead of 52.18, and different random numbers.
+  For the 12.8 model I estimate with statsforecast (a port of R's `Arima`) and load the estimates into a
+  statsmodels state-space model; the coefficients differ from R in the second decimal.
+
+# Key takeaways
+
+* Weekly data: STL + non-seasonal model, DHR with Fourier terms, or TBATS. Moving holidays → dummies in a dynamic regression.
+* Small counts: Croston's method (no intervals); positive/bounded forecasts: log / scaled-logit transformations.
+* Combine forecasts — a simple average is often as good as the best method.
+* Intervals for sums: simulate sample paths and sum them.
+* Backcast by reversing time. Short series → AICc and simple models; long series → recent data or adaptive models.
+* Report whether test errors are one-step or multi-step. Treat missing values and outliers thoughtfully (`na.interp`, `tsoutliers`, `tsclean`).
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts: Melbourne, Australia. <https://otexts.com/fpp2/>*
