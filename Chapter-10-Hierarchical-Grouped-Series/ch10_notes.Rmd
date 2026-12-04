@@ -1,0 +1,669 @@
+---
+title: "Chapter 10 — Forecasting hierarchical or grouped time series"
+subtitle: "Study notes in R and Python · Forecasting: Principles and Practice (2nd ed.)"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: false
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+library(hts)
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch10 as c10
+from hierarchicalforecast.utils import aggregate
+from hierarchicalforecast.core import HierarchicalReconciliation
+from hierarchicalforecast.methods import BottomUp, TopDown, MiddleOut, MinTrace
+from statsforecast.models import AutoARIMA, AutoETS
+plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+```
+
+> **Acknowledgement.** These are my personal study notes for **Chapter 10** of
+> *Forecasting: Principles and Practice* (2nd ed.) by **Rob J Hyndman and George
+> Athanasopoulos** (OTexts, 2018, <https://otexts.com/fpp2/>). I follow the authors'
+> teaching section by section; the ideas, structure, datasets and exercises are theirs.
+> The explanations are summarised in my own words, and every code step is shown twice:
+> **R** (as in the book, package `hts`) and **Python** (my translation, `hierarchicalforecast` plus
+> explicit `numpy` matrix algebra).
+
+# Learning goals
+
+* Represent **hierarchical** (nested) and **grouped** (crossed) collections of series with a **summing matrix S**.
+* Produce **coherent** forecasts (that add up) by bottom-up, top-down, middle-out and **optimal reconciliation**.
+* Write every method as $\tilde{\boldsymbol y}_h = \boldsymbol S\boldsymbol P\hat{\boldsymbol y}_h$ (mapping matrices).
+* Understand the **MinT** estimator and its OLS / WLS / structural / shrinkage approximations.
+
+*(This chapter assumes some matrix algebra.)*
+
+# Introduction
+
+Series often split by attributes — product type, geography, purpose — and each split can be split
+again. Forecasts must then be **coherent**: regional forecasts must add to state forecasts, which must
+add to the national forecast. Nested splits give **hierarchical** series (10.1); splits by attributes that
+cross each other give **grouped** series (10.2). Sections 10.3–10.7 show ways to produce coherent forecasts.
+
+# 10.1 Hierarchical time series
+
+A *K = 2*-level hierarchy (Figure 10.1): **Total** (level 0) → A, B (level 1) → AA, AB, AC, BA, BB (level 2,
+the bottom). Here *n* = 8 series in total and *m* = 5 bottom series. At every time *t*:
+$y_t = y_{AA,t}+y_{AB,t}+y_{AC,t}+y_{BA,t}+y_{BB,t}$, $y_{A,t}=y_{AA,t}+y_{AB,t}+y_{AC,t}$, $y_{B,t}=y_{BA,t}+y_{BB,t}$.
+Stacking all series in $\boldsymbol y_t$ and the bottom ones in $\boldsymbol b_t$:
+$$\boldsymbol y_t = \boldsymbol S\boldsymbol b_t,$$
+where the *n × m* **summing matrix** has the aggregation rows on top and an identity matrix $\boldsymbol I_m$ below.
+
+### The summing matrix of Figure 10.1 {.tabset .tabset-pills}
+
+#### R
+
+```{r S-small}
+S_small <- rbind(Total = c(1, 1, 1, 1, 1),
+                 A     = c(1, 1, 1, 0, 0),
+                 B     = c(0, 0, 0, 1, 1),
+                 diag(5))
+dimnames(S_small) <- list(c("Total", "A", "B", "AA", "AB", "AC", "BA", "BB"),
+                          c("AA", "AB", "AC", "BA", "BB"))
+S_small
+b_t <- c(AA = 10, AB = 20, AC = 5, BA = 7, BB = 8)   # any bottom-level values
+S_small %*% b_t                                      # every series in the hierarchy
+```
+
+#### Python
+
+```{python S-small-py}
+S_small = c10.summing_matrix(["AA", "AB", "AC", "BA", "BB"],
+                             [["Total"] * 5, ["A", "A", "A", "B", "B"]])
+print(S_small.astype(int))
+b_t = np.array([10, 20, 5, 7, 8])
+pd.Series(S_small.to_numpy() @ b_t, index=S_small.index)
+```
+
+### Example: Australian tourism hierarchy {.tabset .tabset-pills}
+
+Quarterly domestic **visitor nights** (millions), 1998 Q1–2016 Q4: Total → 6 states (NSW, QLD, SAU, VIC, WAU,
+OTH = territories + Tasmania) → 20 zones. In `visnights` the first 3 characters of each column name give the
+state and the next 5 the zone, which `hts()` uses via `characters = c(3, 5)`.
+
+#### R
+
+```{r tourism-hts, fig.height=8}
+tourism.hts <- hts(visnights, characters = c(3, 5))
+tourism.hts
+tourism.hts %>% aggts(levels = 0:1) %>%
+  autoplot(facet = TRUE) + xlab("Year") + ylab("millions") + ggtitle("Visitor nights")
+```
+
+#### Python
+
+```{python tourism-hts-py}
+visnights = fpp.load("visnights")
+Y_vis, S_vis, tags_vis = aggregate(c10.visnights_long(visnights), c10.VISNIGHTS_SPEC)
+ids_vis = S_vis["unique_id"].tolist()
+print("n =", S_vis.shape[0], "series, m =", S_vis.shape[1] - 1, "bottom series")
+W = c10.to_wide(Y_vis, "y", ids_vis)
+lev01 = W[ids_vis[:7]]
+fig, axes = plt.subplots(7, 1, figsize=(8, 10), sharex=True)
+for ax, c in zip(axes, lev01.columns):
+    p_ = ax.plot(lev01.index, lev01[c])
+    p_ = ax.set_ylabel(c.split("/")[-1])
+p_ = fig.suptitle("Visitor nights (millions)")
+plt.tight_layout()
+plt.show()
+```
+
+### Bottom level: visitor nights by zone (Figure 10.3) {.tabset .tabset-pills}
+
+#### R
+
+```{r tourism-zones, fig.height=8}
+zones <- data.frame(Date = rep(time(visnights), NCOL(visnights)),
+                    Zone = rep(colnames(visnights), each = NROW(visnights)),
+                    value = as.numeric(visnights))
+zones$State <- substr(zones$Zone, 1, 3)
+ggplot(zones, aes(x = Date, y = value, colour = Zone)) + geom_line() +
+  facet_grid(State ~ ., scales = "free_y") + xlab("Year") + ylab("millions") +
+  ggtitle("Visitor nights by Zone")
+```
+
+#### Python
+
+```{python tourism-zones-py}
+states = ["NSW", "OTH", "QLD", "SAU", "VIC", "WAU"]
+fig, axes = plt.subplots(len(states), 1, figsize=(8, 10), sharex=True)
+t = fpp.ts_time(visnights)
+for ax, s in zip(axes, states):
+    for z in [c for c in visnights.columns if c.startswith(s)]:
+        p_ = ax.plot(t, visnights[z], lw=1, label=z)
+    p_ = ax.set_ylabel(s)
+    p_ = ax.legend(fontsize=6, loc="upper left", ncol=3)
+p_ = fig.suptitle("Visitor nights by Zone")
+plt.tight_layout()
+plt.show()
+```
+
+Each zone has its own dynamics — e.g. coastal WA (WAUCoast) grows strongly in the last few years — which
+is hidden in the national total.
+
+# 10.2 Grouped time series
+
+In a **grouped** structure the attributes are **crossed** rather than nested, so there is no unique
+hierarchy. Figure 10.4: Total split by A/B *or* by X/Y; the bottom level is AX, AY, BX, BY. Now
+$y_{A,t} = y_{AX,t}+y_{AY,t}$ and also $y_{X,t} = y_{AX,t}+y_{BX,t}$, so *n* = 9 and *m* = 4.
+
+### The summing matrix of Figure 10.4 {.tabset .tabset-pills}
+
+#### R
+
+```{r S-grouped}
+S_grp <- rbind(Total = c(1, 1, 1, 1),
+               A = c(1, 1, 0, 0), B = c(0, 0, 1, 1),
+               X = c(1, 0, 1, 0), Y = c(0, 1, 0, 1),
+               diag(4))
+dimnames(S_grp) <- list(c("Total", "A", "B", "X", "Y", "AX", "AY", "BX", "BY"), c("AX", "AY", "BX", "BY"))
+S_grp
+```
+
+#### Python
+
+```{python S-grouped-py}
+S_grp = c10.summing_matrix(["AX", "AY", "BX", "BY"],
+                           [["Total"] * 4, ["A", "A", "B", "B"], ["X", "Y", "X", "Y"]])
+S_grp.astype(int)
+```
+
+### Example: Australian prison population {.tabset .tabset-pills}
+
+Quarterly adult prisoners ('000), 2005 Q1–2016 Q4, by **state** (8), **gender** (2) and **legal status**
+(sentenced / remanded) — three crossed factors. Column names hold state (3 characters), gender (1) and
+legal status (9). `gts()` builds every grouping; with the interaction Gender × Legal included there are
+*n* = 81 series and *m* = 32 bottom series.
+
+#### R
+
+```{r prison-gts, fig.height=7}
+prison.gts <- gts(prison / 1e3, characters = c(3, 1, 9),
+                  gnames = c("State", "Gender", "Legal", "State*Gender", "State*Legal",
+                             "State*Gender*Legal"))
+dim(smatrix(prison.gts))
+p1 <- prison.gts %>% aggts(level = 0) %>% autoplot() + ggtitle("Australian prison population") +
+  xlab("Year") + ylab("Total number of prisoners ('000)")
+groups <- aggts(prison.gts, level = 1:3)
+gdf <- data.frame(Date = rep(time(groups), NCOL(groups)),
+                  Series = rep(colnames(groups), each = NROW(groups)), value = as.numeric(groups))
+gdf$Group <- sub("/.*", "", gdf$Series)
+p2 <- ggplot(gdf, aes(x = Date, y = value, group = Series, colour = Series)) + geom_line() +
+  facet_grid(. ~ Group, scales = "free_y") + xlab("Year") + ylab("Number of prisoners ('000)")
+gridExtra::grid.arrange(p1, p2, ncol = 1)
+```
+
+#### Python
+
+```{python prison-gts-py}
+prison = fpp.load("prison") / 1e3
+Y_pr, S_pr, tags_pr = aggregate(c10.prison_long(prison), c10.PRISON_SPEC)
+ids_pr = S_pr["unique_id"].tolist()
+print("n =", S_pr.shape[0], " m =", S_pr.shape[1] - 1)
+Wp = c10.to_wide(Y_pr, "y", ids_pr)
+fig = plt.figure(figsize=(10, 7))
+ax0 = fig.add_subplot(2, 1, 1)
+p_ = ax0.plot(Wp.index, Wp["Total"], color="black")
+p_ = ax0.set_title("Australian prison population")
+p_ = ax0.set_ylabel("Total ('000)")
+for j, key in enumerate(["Total/Gender", "Total/Legal", "Total/State"]):
+    ax = fig.add_subplot(2, 3, 4 + j)
+    for c in tags_pr[key]:
+        p_ = ax.plot(Wp.index, Wp[c], lw=1, label=c.split("/")[-1])
+    p_ = ax.set_title(key.split("/")[-1])
+    p_ = ax.legend(fontsize=6)
+plt.tight_layout()
+plt.show()
+```
+
+### Two attributes at a time (Figure 10.6) {.tabset .tabset-pills}
+
+#### R
+
+```{r prison-two-way, fig.height=7}
+two <- aggts(prison.gts, level = 4:6)
+tdf <- data.frame(Date = rep(time(two), NCOL(two)), Series = rep(colnames(two), each = NROW(two)),
+                  value = as.numeric(two))
+tdf$Group <- sub("/.*", "", tdf$Series)
+ggplot(tdf, aes(Date, value, group = Series)) + geom_line(alpha = 0.6) +
+  facet_wrap(~ Group, ncol = 1, scales = "free_y") + ylab("Number of prisoners ('000)")
+```
+
+#### Python
+
+```{python prison-two-way-py}
+fig, axes = plt.subplots(3, 1, figsize=(9, 8))
+for ax, key in zip(axes, ["Total/State/Gender", "Total/State/Legal", "Total/Gender/Legal"]):
+    for c in tags_pr[key]:
+        p_ = ax.plot(Wp.index, Wp[c], lw=0.8, alpha=0.7)
+    p_ = ax.set_title(key.replace("Total/", ""))
+plt.tight_layout()
+plt.show()
+```
+
+# 10.3 The bottom-up approach
+
+Forecast every **bottom-level** series, then add them up:
+$\tilde{\boldsymbol y}_h = \boldsymbol S\hat{\boldsymbol b}_h$. No information is lost to aggregation,
+but bottom-level data are noisy and hard to forecast.
+
+In R, `forecast()` on an `hts`/`gts` object fits ETS (`fmethod = "ets"`), ARIMA (`"arima"`) or random walks
+(`"rw"`) to the series it needs, and `method` chooses how they are made coherent.
+
+### Bottom-up ARIMA forecasts of the prison population {.tabset .tabset-pills}
+
+#### R
+
+```{r prison-bu}
+prison_bu <- forecast(prison.gts, h = 8, method = "bu", fmethod = "arima")
+round(aggts(prison_bu, levels = 0:3)[, 1:6], 2)
+```
+
+#### Python
+
+```{python prison-bu-py}
+Yhat_pr, Yfit_pr = c10.base_forecasts(Y_pr, AutoARIMA(season_length=4), h=8)
+hrec = HierarchicalReconciliation(reconcilers=[BottomUp()])
+rec_pr = hrec.reconcile(Y_hat_df=Yhat_pr, Y_df=Yfit_pr, S_df=S_pr, tags=tags_pr)
+bu_w = c10.to_wide(rec_pr, "AutoARIMA/BottomUp", ids_pr)
+bu_w.iloc[:, :6].round(2)
+```
+
+# 10.4 Top-down approaches
+
+Forecast only the **Total**, then split it down with proportions $p_1,\dots,p_m$:
+$\hat{\boldsymbol b}_h = \boldsymbol p\,\hat y_h$ and $\tilde{\boldsymbol y}_h = \boldsymbol S\boldsymbol p\,\hat y_h$.
+Only for strictly **hierarchical** structures.
+
+* **Average historical proportions** (Gross–Sohl A, `tdgsa`): $p_j = \frac1T\sum_t y_{j,t}/y_t$.
+* **Proportions of the historical averages** (Gross–Sohl F, `tdgsf`): $p_j = \bar y_j / \bar y$.
+* **Forecast proportions** (`tdfp`): proportions from the *base forecasts* at each node, multiplied down the
+  tree: $p_j = \prod_{\ell=0}^{K-1} \hat y_{j,h}^{(\ell)} / \hat S_{j,h}^{(\ell+1)}$, where
+  $\hat S^{(\ell+1)}$ is the sum of the base forecasts of the node's siblings one level below.
+
+Simple and reliable at the top, good for low counts — but they lose the individual dynamics of the lower
+series and **all top-down forecasts are biased**.
+
+### Historical proportions by hand vs. `hts` {.tabset .tabset-pills}
+
+#### R
+
+```{r td-props}
+bts <- tourism.hts$bts; tot <- rowSums(bts)
+p_gsa <- colMeans(bts / tot)
+p_gsf <- colMeans(bts) / mean(tot)
+round(cbind(gsa = p_gsa, gsf = p_gsf)[1:6, ], 4)
+td <- lapply(c("tdgsa", "tdgsf", "tdfp"), function(m)
+  aggts(forecast(tourism.hts, h = 8, method = m, fmethod = "arima"), levels = 1))
+names(td) <- c("tdgsa", "tdgsf", "tdfp")
+round(sapply(td, function(x) x[1, ]), 2)    # first-quarter forecasts by state
+```
+
+#### Python
+
+```{python td-props-py}
+B = W[ids_vis[7:]].to_numpy()
+tot = B.sum(axis=1)
+p_gsa = c10.td_proportions_gsa(B, tot)
+p_gsf = c10.td_proportions_gsf(B, tot)
+print(pd.DataFrame({"gsa": p_gsa, "gsf": p_gsf}, index=[i.split("/")[-1] for i in ids_vis[7:]]).head(6).round(4))
+Yhat_vis, Yfit_vis = c10.base_forecasts(Y_vis, AutoARIMA(season_length=4), h=8)
+hrec = HierarchicalReconciliation(reconcilers=[
+    TopDown(method="average_proportions"), TopDown(method="proportion_averages"),
+    TopDown(method="forecast_proportions")])
+td_rec = hrec.reconcile(Y_hat_df=Yhat_vis, Y_df=Yfit_vis, S_df=S_vis, tags=tags_vis)
+cols = {"tdgsa": "AutoARIMA/TopDown_method-average_proportions",
+        "tdgsf": "AutoARIMA/TopDown_method-proportion_averages",
+        "tdfp": "AutoARIMA/TopDown_method-forecast_proportions"}
+pd.DataFrame({k: c10.to_wide(td_rec, v, ids_vis).iloc[0, 1:7].to_numpy() for k, v in cols.items()},
+             index=states).round(2)
+```
+
+# 10.5 Middle-out approach
+
+Pick a **middle level** and forecast every series there. Above it: aggregate up (bottom-up). Below it:
+split down with forecast proportions (top-down). In `hts`: `method = "mo"` with `level =`.
+
+### Middle-out from the state level {.tabset .tabset-pills}
+
+#### R
+
+```{r mo}
+mo <- forecast(tourism.hts, h = 8, method = "mo", level = 1, fmethod = "arima")
+round(aggts(mo, levels = 0:1)[1:4, ], 2)
+```
+
+#### Python
+
+```{python mo-py}
+hrec = HierarchicalReconciliation(reconcilers=[MiddleOut(middle_level="Country/State",
+                                                         top_down_method="forecast_proportions")])
+mo_rec = hrec.reconcile(Y_hat_df=Yhat_vis, Y_df=Yfit_vis, S_df=S_vis, tags=tags_vis)
+mo_col = [c for c in mo_rec.columns if "MiddleOut" in c][0]
+c10.to_wide(mo_rec, mo_col, ids_vis).iloc[:4, :7].round(2)
+```
+
+# 10.6 Mapping matrices
+
+All the methods above have the form
+$$\tilde{\boldsymbol y}_h = \boldsymbol S\boldsymbol P\hat{\boldsymbol y}_h,$$
+where $\hat{\boldsymbol y}_h$ stacks the **base forecasts** of all *n* series (made independently), $\boldsymbol P$
+(*m × n*) maps them to the bottom level and $\boldsymbol S$ adds them back up.
+
+* Bottom-up: $\boldsymbol P = [\,\boldsymbol 0_{m\times(n-m)} \mid \boldsymbol I_m\,]$ — keep only the bottom base forecasts.
+* Top-down: $\boldsymbol P = [\,\boldsymbol p \mid \boldsymbol 0_{m\times(n-1)}\,]$ — keep only the Total, split by $\boldsymbol p$.
+* Middle-out: a mixture of the two.
+
+$\boldsymbol R = \boldsymbol S\boldsymbol P$ is a **reconciliation matrix**. These methods only *move* one level's
+forecasts around; a general $\boldsymbol P$ could combine **all** base forecasts — the idea of Section 10.7.
+
+### P matrices and coherent forecasts for the small hierarchy {.tabset .tabset-pills}
+
+Made-up, *incoherent* base forecasts for Figure 10.1 (Total ≠ A + B, etc.).
+
+#### R
+
+```{r mapping}
+yhat <- c(Total = 100, A = 55, B = 40, AA = 20, AB = 25, AC = 12, BA = 18, BB = 20)
+n <- 8; m <- 5
+P_bu <- cbind(matrix(0, m, n - m), diag(m))
+p <- c(0.2, 0.25, 0.1, 0.2, 0.25)                  # example top-down proportions (sum to 1)
+P_td <- cbind(p, matrix(0, m, n - 1))
+cbind(base = yhat,
+      bottom_up = drop(S_small %*% P_bu %*% yhat),
+      top_down  = drop(S_small %*% P_td %*% yhat))
+# Unbiasedness requires S P S = S: true for bottom-up, false for top-down
+c(bottom_up = all.equal(S_small %*% P_bu %*% S_small, S_small),
+  top_down  = isTRUE(all.equal(S_small %*% P_td %*% S_small, S_small)))
+```
+
+#### Python
+
+```{python mapping-py}
+yhat = np.array([100, 55, 40, 20, 25, 12, 18, 20], dtype=float)
+S = S_small.to_numpy()
+P_bu = c10.P_matrix(S, "bu")
+p = np.array([0.2, 0.25, 0.1, 0.2, 0.25])
+P_td = c10.P_matrix(S, "td", p)
+print(pd.DataFrame({"base": yhat, "bottom_up": S @ P_bu @ yhat, "top_down": S @ P_td @ yhat},
+                   index=S_small.index))
+print({"bottom_up": bool(np.allclose(S @ P_bu @ S, S)), "top_down": bool(np.allclose(S @ P_td @ S, S))})
+```
+
+# 10.7 The optimal reconciliation approach
+
+Choose $\boldsymbol P$ to make the coherent forecasts as accurate as possible.
+
+* If the base forecasts are unbiased, the coherent ones are unbiased provided $\boldsymbol S\boldsymbol P\boldsymbol S = \boldsymbol S$
+  (no top-down method satisfies this).
+* The coherent forecast errors have covariance
+  $\boldsymbol V_h = \boldsymbol S\boldsymbol P\boldsymbol W_h\boldsymbol P'\boldsymbol S'$, where
+  $\boldsymbol W_h$ is the covariance of the base forecast errors.
+* Minimising the total error variance $\operatorname{tr}(\boldsymbol V_h)$ subject to $\boldsymbol S\boldsymbol P\boldsymbol S=\boldsymbol S$ gives
+  $$\boldsymbol P = (\boldsymbol S'\boldsymbol W_h^{-1}\boldsymbol S)^{-1}\boldsymbol S'\boldsymbol W_h^{-1},\qquad
+  \tilde{\boldsymbol y}_h = \boldsymbol S(\boldsymbol S'\boldsymbol W_h^{-1}\boldsymbol S)^{-1}\boldsymbol S'\boldsymbol W_h^{-1}\hat{\boldsymbol y}_h \quad\text{(MinT)}.$$
+
+$\boldsymbol W_h$ is hard to estimate, so four approximations are used:
+
+| Approximation | $\boldsymbol W_h$ | `hts` | `hierarchicalforecast` |
+|---|---|---|---|
+| OLS | $k_h\boldsymbol I$ (ignores scale and correlation) | `method="comb", weights="ols"` | `MinTrace("ols")` |
+| WLS, variance scaling | $k_h\,\text{diag}(\hat{\boldsymbol W}_1)$, one-step residual variances | `weights="wls"` (the default) | `MinTrace("wls_var")` |
+| WLS, structural scaling | $k_h\boldsymbol\Lambda$, $\boldsymbol\Lambda=\text{diag}(\boldsymbol S\boldsymbol 1)$ (number of bottom series in each node) — needs no residuals (e.g. judgmental base forecasts) | `weights="nseries"` | `MinTrace("wls_struct")` |
+| MinT | $k_h\hat{\boldsymbol W}_1$ — full one-step covariance; sample (`"sam"`) or **shrinkage** towards the diagonal (`"shr"`), needed when *m* is large relative to *T* | `weights="mint", covariance="shr"` | `MinTrace("mint_shrink")` |
+
+Optimal reconciliation uses information from **every** level — features visible only at some levels
+(e.g. summer coastal vs. winter mountain destinations) are not lost.
+
+### The MinT formula written out — R's `hts` and Python agree to 1e-12 {.tabset .tabset-pills}
+
+Base ARIMA forecasts for every tourism series (training data to 2014 Q4) are reconciled by hand with
+the formula above and compared with `hts`.
+
+#### R
+
+```{r mint-by-hand}
+train_hts <- window(tourism.hts, end = c(2014, 4))
+ally <- allts(train_hts)
+models <- lapply(seq_len(ncol(ally)), function(i) auto.arima(ally[, i]))
+base <- sapply(models, function(m) forecast(m, h = 8)$mean)           # h x n base forecasts
+resid <- sapply(seq_along(models), function(i) ally[, i] - fitted(models[[i]]))
+S <- as.matrix(smatrix(train_hts))
+reconcile <- function(W) t(S %*% solve(t(S) %*% solve(W) %*% S, t(S) %*% solve(W)) %*% t(base))
+mint_hand <- reconcile(diag(colMeans(resid^2)))                       # WLS (variance scaling)
+mint_hts  <- allts(forecast(train_hts, h = 8, method = "comb", weights = "wls", fmethod = "arima"))
+max(abs(mint_hand - mint_hts))
+```
+
+#### Python
+
+```{python mint-by-hand-py}
+import json
+ref = json.load(open("../tests/reference/ch10_reference.json"))     # R's base forecasts & residuals
+S = np.array(ref["S"]); base = np.array(ref["base"]); resid = np.array(ref["resid"])
+checks = {
+    "bottom-up": (c10.reconcile_bu(base, S), ref["bu"]),
+    "OLS":       (c10.reconcile_ols(base, S), ref["ols"]),
+    "WLS (var)": (c10.reconcile_wls(base, S, resid), ref["wls"]),
+    "WLS (structural)": (c10.reconcile_nseries(base, S), ref["nseries"]),
+    "MinT (shrink)": (c10.reconcile_mint(base, S, resid, "shr"), ref["mint"]),
+    "top-down gsa": (c10.reconcile_td(base[:, 0], S, c10.td_proportions_gsa(
+        fpp.window(visnights, end=(2014, 4))[ref["bottom_names"]].to_numpy(),
+        fpp.window(visnights, end=(2014, 4)).sum(axis=1).to_numpy())), ref["tdgsa"]),
+    "top-down fp": (c10.td_forecast_proportions(base, S, c10.parents_from_S(S)), ref["tdfp"]),
+    "middle-out": (c10.middle_out(base, S, c10.parents_from_S(S), range(1, 7)), ref["mo"]),
+}
+pd.Series({k: float(np.max(np.abs(np.asarray(a) - np.asarray(b)))) for k, (a, b) in checks.items()},
+          name="max |Python - R|")
+```
+
+### Example: forecasting the Australian prison population (Figure 10.8) {.tabset .tabset-pills}
+
+Default `forecast()` on a `gts`: ETS base forecasts, reconciled by WLS with variance scaling.
+
+#### R
+
+```{r prison-opt, fig.height=7}
+prisonfc <- forecast(prison.gts)
+fcsts <- aggts(prisonfc, levels = 0:3)
+groups <- aggts(prison.gts, levels = 0:3)
+allp <- ts(rbind(groups, fcsts), start = start(groups), frequency = 4)
+p1 <- autoplot(allp[, "Total"]) + ggtitle("Australian prison population") +
+  xlab("Year") + ylab("Total number of prisoners ('000)") + geom_vline(xintercept = 2017)
+adf <- data.frame(Date = rep(time(allp), NCOL(allp) - 1),
+                  Series = rep(colnames(allp)[-1], each = NROW(allp)), value = as.numeric(allp[, -1]))
+adf$Group <- sub("/.*", "", adf$Series)
+p2 <- ggplot(adf, aes(Date, value, group = Series, colour = Series)) + geom_line() +
+  facet_grid(. ~ Group, scales = "free_y") + geom_vline(xintercept = 2017) +
+  xlab("Year") + ylab("Number of prisoners ('000)") + theme(legend.position = "none")
+gridExtra::grid.arrange(p1, p2, ncol = 1)
+```
+
+#### Python
+
+```{python prison-opt-py}
+Yhat_e, Yfit_e = c10.base_forecasts(Y_pr, AutoETS(season_length=4), h=8)
+hrec = HierarchicalReconciliation(reconcilers=[MinTrace(method="wls_var")])
+pr_rec = hrec.reconcile(Y_hat_df=Yhat_e, Y_df=Yfit_e, S_df=S_pr, tags=tags_pr)
+fw = c10.to_wide(pr_rec, "AutoETS/MinTrace_method-wls_var", ids_pr)
+fig = plt.figure(figsize=(10, 7))
+ax0 = fig.add_subplot(2, 1, 1)
+p_ = ax0.plot(Wp.index, Wp["Total"], color="black")
+p_ = ax0.plot(fw.index, fw["Total"], color="C0")
+p_ = ax0.axvline(pd.Timestamp("2017-01-01"), color="grey")
+p_ = ax0.set_title("Australian prison population")
+for j, key in enumerate(["Total/Gender", "Total/Legal", "Total/State"]):
+    ax = fig.add_subplot(2, 3, 4 + j)
+    for k, c in enumerate(tags_pr[key]):
+        p_ = ax.plot(pd.concat([Wp[c], fw[c]]), lw=1, color=f"C{k % 10}")
+    p_ = ax.axvline(pd.Timestamp("2017-01-01"), color="grey")
+    p_ = ax.set_title(key.split("/")[-1])
+plt.tight_layout()
+plt.show()
+```
+
+### Bottom-up vs. optimal reconciliation on 2015 Q1–2016 Q4 (Table 10.1) {.tabset .tabset-pills}
+
+MAPE and MASE averaged over the series in each group (ETS base forecasts, training data to 2014 Q4).
+
+#### R
+
+```{r prison-acc}
+grp_acc <- function(fc, test, train, cols) {
+  e <- test[, cols, drop = FALSE] - fc[, cols, drop = FALSE]
+  tr <- train[, cols, drop = FALSE]
+  scale <- colMeans(abs(tr[-(1:4), , drop = FALSE] - tr[1:(nrow(tr) - 4), , drop = FALSE]))
+  c(MAPE = mean(colMeans(abs(100 * e / test[, cols, drop = FALSE]))),
+    MASE = mean(colMeans(abs(e)) / scale))
+}
+pr_train <- window(prison.gts, end = c(2014, 4)); pr_test <- window(prison.gts, start = 2015)
+fc_bu  <- allts(forecast(pr_train, h = 8, method = "bu"))
+fc_opt <- allts(forecast(pr_train, h = 8))
+te <- allts(pr_test); tr <- allts(pr_train); nm <- colnames(tr)
+grp <- list(Total = 1, State = grep("^State/", nm), `Legal status` = grep("^Legal/", nm),
+            Gender = grep("^Gender/", nm), Bottom = (ncol(tr) - 31):ncol(tr), `All series` = seq_along(nm))
+tab_r <- t(sapply(grp, function(cols) c(BU = grp_acc(fc_bu, te, tr, cols), Opt = grp_acc(fc_opt, te, tr, cols))))
+round(tab_r, 2)
+```
+
+#### Python
+
+```{python prison-acc-py}
+pr_tr = Y_pr[Y_pr["ds"] < "2015-01-01"]
+pr_te = c10.to_wide(Y_pr[Y_pr["ds"] >= "2015-01-01"], "y", ids_pr)
+Yh, Yf = c10.base_forecasts(pr_tr, AutoETS(season_length=4), h=8)
+hrec = HierarchicalReconciliation(reconcilers=[BottomUp(), MinTrace(method="wls_var")])
+rr = hrec.reconcile(Y_hat_df=Yh, Y_df=Yf, S_df=S_pr, tags=tags_pr)
+trw = c10.to_wide(pr_tr, "y", ids_pr)
+groups_py = {"Total": ["Total"], "State": tags_pr["Total/State"], "Legal status": tags_pr["Total/Legal"],
+             "Gender": tags_pr["Total/Gender"], "Bottom": tags_pr["Total/State/Gender/Legal"], "All series": ids_pr}
+out = {}
+for lab, col in [("BU", "AutoETS/BottomUp"), ("Opt", "AutoETS/MinTrace_method-wls_var")]:
+    a = c10.group_accuracy(c10.to_wide(rr, col, ids_pr), pr_te, trw, groups_py)
+    out[f"{lab}.MAPE"] = a["MAPE"]
+    out[f"{lab}.MASE"] = a["MASE"]
+pd.DataFrame(out).round(2)
+```
+
+R reproduces the book's Table 10.1 exactly (e.g. Total: bottom-up MAPE 5.32 / MASE 1.84 vs. optimal
+3.08 / 1.06). In Python (statsforecast ETS base forecasts) the numbers differ a little because some ETS
+models differ, but the conclusion is the same: optimal reconciliation is more accurate than bottom-up for
+every group, and especially for the top level.
+
+# Model testing — every model used in this chapter
+
+Tourism hierarchy, training data 1998 Q1–2014 Q4, test 2015 Q1–2016 Q4 (h = 8). ARIMA base forecasts
+for all 27 series, then **every** coherence method of the chapter. Errors are averaged over the series of
+each level (RMSE in millions of nights; MASE scaled by in-sample seasonal naïve).
+
+### Accuracy by level {.tabset .tabset-pills}
+
+#### R
+
+```{r model-testing}
+vis_train <- window(tourism.hts, end = c(2014, 4)); vis_test <- window(tourism.hts, start = 2015)
+methods <- list(
+  "Base (incoherent)"   = NULL,
+  "Bottom-up"           = list(method = "bu"),
+  "Top-down gsa"        = list(method = "tdgsa"),
+  "Top-down gsf"        = list(method = "tdgsf"),
+  "Top-down fp"         = list(method = "tdfp"),
+  "Middle-out (states)" = list(method = "mo", level = 1),
+  "OLS"                 = list(method = "comb", weights = "ols"),
+  "WLS (variance)"      = list(method = "comb", weights = "wls"),
+  "WLS (structural)"    = list(method = "comb", weights = "nseries"),
+  "MinT (shrink)"       = list(method = "comb", weights = "mint", covariance = "shr"))
+te <- allts(vis_test); tr <- allts(vis_train)
+lev <- list(Total = 1, States = 2:7, Zones = 8:27, All = 1:27)
+acc_level <- function(fc) {
+  e <- te - fc
+  scale <- colMeans(abs(tr[-(1:4), ] - tr[1:(nrow(tr) - 4), ]))
+  rmse <- sqrt(colMeans(e^2)); mase <- colMeans(abs(e)) / scale
+  unlist(lapply(lev, function(i) c(RMSE = mean(rmse[i]), MASE = mean(mase[i]))))
+}
+results_r <- t(sapply(names(methods), function(nm) {
+  fc <- if (is.null(methods[[nm]])) base else
+    allts(do.call(forecast, c(list(vis_train, h = 8, fmethod = "arima"), methods[[nm]])))
+  acc_level(fc)
+}))
+round(results_r[, c("Total.RMSE", "States.RMSE", "Zones.RMSE", "Total.MASE", "States.MASE", "Zones.MASE", "All.MASE")], 3)
+```
+
+#### Python
+
+```{python model-testing-py}
+vis_tr = Y_vis[Y_vis["ds"] < "2015-01-01"]
+vis_te = c10.to_wide(Y_vis[Y_vis["ds"] >= "2015-01-01"], "y", ids_vis)
+trw = c10.to_wide(vis_tr, "y", ids_vis)
+Yh, Yf = c10.base_forecasts(vis_tr, AutoARIMA(season_length=4), h=8)
+recs = [BottomUp(), TopDown(method="average_proportions"), TopDown(method="proportion_averages"),
+        TopDown(method="forecast_proportions"),
+        MiddleOut(middle_level="Country/State", top_down_method="forecast_proportions"),
+        MinTrace(method="ols"), MinTrace(method="wls_var"), MinTrace(method="wls_struct"),
+        MinTrace(method="mint_shrink")]
+rv = HierarchicalReconciliation(reconcilers=recs).reconcile(Y_hat_df=Yh, Y_df=Yf, S_df=S_vis, tags=tags_vis)
+labels = ["Base (incoherent)", "Bottom-up", "Top-down gsa", "Top-down gsf", "Top-down fp",
+          "Middle-out (states)", "OLS", "WLS (variance)", "WLS (structural)", "MinT (shrink)"]
+model_cols = [c for c in rv.columns if c.startswith("AutoARIMA")]
+levels_py = {"Total": ids_vis[:1], "States": ids_vis[1:7], "Zones": ids_vis[7:], "All": ids_vis}
+rows = {}
+for lab, col in zip(labels, model_cols):
+    fcw = c10.to_wide(rv, col, ids_vis)
+    a = c10.group_accuracy(fcw, vis_te, trw, levels_py)
+    rows[lab] = {"Total.RMSE": a.loc["Total", "RMSE"], "States.RMSE": a.loc["States", "RMSE"],
+                 "Zones.RMSE": a.loc["Zones", "RMSE"], "Total.MASE": a.loc["Total", "MASE"],
+                 "States.MASE": a.loc["States", "MASE"], "Zones.MASE": a.loc["Zones", "MASE"],
+                 "All.MASE": a.loc["All", "MASE"]}
+    if lab != "Base (incoherent)":
+        assert c10.is_coherent(fcw.to_numpy(), S_vis.drop(columns="unique_id").to_numpy())
+results_py = pd.DataFrame(rows).T
+results_py.round(3)
+```
+
+### What the test shows
+
+* Every reconciled set is **coherent** (checked in the Python code; `hts` guarantees it in R); the base forecasts are not.
+* **Bottom-up** is the worst method for the **Total** (the noisy zone models miss the national upturn of
+  2015–16), although it equals the base forecasts for the zones.
+* **Top-down with historical proportions** (gsa, gsf) keeps the Total's base forecast but is clearly the
+  **worst for states and zones**: fixed historical shares miss the changing mix (e.g. WAUCoast's growth).
+  **Top-down with forecast proportions** fixes most of that and is among the best here.
+* Of the optimal combinations, **OLS** is the best on this test period (overall best in R; essentially tied
+  with top-down forecast proportions in Python), with structural WLS and MinT-shrink next; variance-scaled WLS sits close to bottom-up because the zone series have the
+  smallest residual variances and so dominate the weighting. All of them beat bottom-up at the top and
+  top-down (historical) at the bottom — the chapter's point that combining all levels is a safe default,
+  even if no single method wins on every test set.
+* **R vs Python.** Given the *same* base forecasts, Python reproduces every `hts` method to ~1e-12
+  (bottom-up, the three top-down methods, middle-out, OLS, WLS, structural WLS and MinT-shrink by hand;
+  `hierarchicalforecast` matches all of them too except MinT-shrink, whose shrinkage estimator differs
+  slightly). Differences between the two accuracy tables come only from the *base* forecasts:
+  `statsforecast`'s AutoARIMA/AutoETS choose slightly different models than R's `auto.arima`/`ets` for some
+  series; the broad ranking of the methods is the same.
+
+# Key takeaways
+
+* $\boldsymbol y_t = \boldsymbol S\boldsymbol b_t$ describes any hierarchy or grouping.
+* Coherent forecasts: $\tilde{\boldsymbol y}_h = \boldsymbol S\boldsymbol P\hat{\boldsymbol y}_h$ — bottom-up, top-down and
+  middle-out are special choices of $\boldsymbol P$.
+* Top-down methods are biased ($\boldsymbol S\boldsymbol P\boldsymbol S\neq\boldsymbol S$); bottom-up and MinT are not.
+* MinT: $\boldsymbol P = (\boldsymbol S'\boldsymbol W_h^{-1}\boldsymbol S)^{-1}\boldsymbol S'\boldsymbol W_h^{-1}$, with OLS, WLS (variance or
+  structural) or shrinkage approximations of $\boldsymbol W_h$; it uses information from all levels.
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts: Melbourne, Australia. <https://otexts.com/fpp2/>*

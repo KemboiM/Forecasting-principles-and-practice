@@ -1,0 +1,274 @@
+---
+title: "Chapter 10 — Exercises"
+subtitle: "Section 10.8 · Forecasting: Principles and Practice (2nd ed.) · solutions in R and Python"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+library(hts)
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch10 as c10
+from hierarchicalforecast.utils import aggregate
+from hierarchicalforecast.core import HierarchicalReconciliation
+from hierarchicalforecast.methods import BottomUp, TopDown, MinTrace
+from statsforecast.models import AutoARIMA
+plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+```
+
+> **Acknowledgement.** Exercises from Section 10.8 of *Forecasting: Principles and Practice*
+> (2nd ed.) by **Rob J Hyndman and George Athanasopoulos** (<https://otexts.com/fpp2/>).
+> The questions are paraphrased; the answers are my own.
+
+# Exercise 1 — Summing matrices for the tourism hierarchy and the prison grouped structure
+
+*Write out S for both structures and verify with `smatrix()`.*
+
+**Tourism** (n = 27, m = 20). Rows, in `hts` order: Total; the six states (NSW, OTH, QLD, SAU, VIC, WAU);
+then the 20 zones. Columns are the zones (sorted within state: NSW = Metro, NthCo, NthIn, SthCo, SthIn;
+OTH = Metro, NoMet; QLD = Cntrl, Metro, NthCo; SAU = Coast, Inner, Metro; VIC = EstCo, Inner, Metro, WstCo;
+WAU = Coast, Inner, Metro).
+
+$$\boldsymbol S_{\text{tourism}} = \begin{bmatrix} \boldsymbol 1_{20}' \\[2pt]
+\begin{smallmatrix}\boldsymbol 1_5' & & & & & \\ & \boldsymbol 1_2' & & & & \\ & & \boldsymbol 1_3' & & & \\ & & & \boldsymbol 1_3' & & \\ & & & & \boldsymbol 1_4' & \\ & & & & & \boldsymbol 1_3'\end{smallmatrix}\\[2pt]
+\boldsymbol I_{20}\end{bmatrix}$$
+
+(row 1: all ones; rows 2–7: block-diagonal ones picking each state's zones; rows 8–27: identity).
+
+**Prison** (n = 81, m = 32): Total (1 row of ones); State (8 rows, each summing the 4 gender × legal
+series of a state); Gender (2 rows, 16 ones each); Legal status (2 rows, 16 ones each); State × Gender
+(16 rows, 2 ones each); State × Legal (16 rows, 2 ones each); Gender × Legal (4 rows, 8 ones each); and the
+identity $\boldsymbol I_{32}$ for the bottom level. 1 + 8 + 2 + 2 + 16 + 16 + 4 + 32 = 81.
+
+### Build S by hand and check it against `smatrix()` / `aggregate()` {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1}
+tourism.hts <- hts(visnights, characters = c(3, 5))
+zones <- colnames(tourism.hts$bts); st <- substr(zones, 1, 3)
+S_t <- rbind(rep(1, 20),
+             t(sapply(sort(unique(st)), function(s) as.numeric(st == s))),
+             diag(20))
+c(dim = dim(S_t), identical_to_smatrix = all(S_t == smatrix(tourism.hts)))
+
+prison.gts <- gts(prison / 1e3, characters = c(3, 1, 9),
+                  gnames = c("State", "Gender", "Legal", "State*Gender", "State*Legal", "State*Gender*Legal"))
+b <- colnames(prison.gts$bts)
+State <- substr(b, 1, 3); Gender <- substr(b, 4, 4); Legal <- substr(b, 5, 13)
+rows_for <- function(key) t(sapply(unique(key), function(k) as.numeric(key == k)))
+S_p <- rbind(rep(1, 32), rows_for(State), rows_for(Gender), rows_for(Legal),
+             rows_for(paste(State, Gender)), rows_for(paste(State, Legal)),
+             rows_for(paste(Gender, Legal)), diag(32))
+c(dim = dim(S_p), identical_to_smatrix = all(S_p == smatrix(prison.gts)))
+```
+
+#### Python
+
+```{python ex1-py}
+visnights = fpp.load("visnights")
+zones = sorted(visnights.columns)
+S_t = c10.summing_matrix(zones, [["Total"] * 20, [z[:3] for z in zones]])
+Y_vis, S_vis, tags_vis = aggregate(c10.visnights_long(visnights), c10.VISNIGHTS_SPEC)
+S_lib = S_vis.drop(columns="unique_id").to_numpy()
+print("tourism:", S_t.shape, "identical to hierarchicalforecast S:", bool(np.array_equal(S_t.to_numpy(), S_lib)))
+
+prison = fpp.load("prison") / 1e3
+b = list(prison.columns)
+State = [x[:3].strip() for x in b]; Gender = [x[3] for x in b]; Legal = [x[4:].strip() for x in b]
+S_p = c10.summing_matrix(b, [["Total"] * 32, State, Gender, Legal,
+                             [s + g for s, g in zip(State, Gender)], [s + l for s, l in zip(State, Legal)],
+                             [g + l for g, l in zip(Gender, Legal)]])
+Y_pr, S_pr, tags_pr = aggregate(c10.prison_long(prison), c10.PRISON_SPEC)
+# align hierarchicalforecast's bottom columns ("Total/ACT/F/Remanded") with ours ("ACTFRemanded ")
+lib = S_pr.drop(columns="unique_id")
+key = {c: "".join(c.split("/")[1:]) for c in lib.columns}
+ours = {"".join([s, g, l]): c for s, g, l, c in zip(State, Gender, Legal, b)}
+lib_rows = sorted(map(tuple, lib[[k for k in lib.columns]].rename(columns=key)[list(ours)].to_numpy()))
+our_rows = sorted(map(tuple, S_p[list(ours.values())].to_numpy()))
+print("prison:", S_p.shape, "same rows as hierarchicalforecast S:", lib_rows == our_rows)
+```
+
+# Exercise 2 — Bottom-up ARIMA forecasts for `visnights`
+
+### Forecasts by level {.tabset .tabset-pills}
+
+#### R
+
+```{r ex2, fig.height=9}
+fc_bu <- forecast(tourism.hts, h = 8, method = "bu", fmethod = "arima")
+plot_levels <- function(fc, title) {
+  p0 <- autoplot(aggts(tourism.hts, levels = 0)) + autolayer(aggts(fc, levels = 0), series = "forecast") +
+    ylab("Total") + ggtitle(title) + theme(legend.position = "none")
+  p1 <- autoplot(aggts(tourism.hts, levels = 1)) + autolayer(aggts(fc, levels = 1)) + ylab("States")
+  p2 <- autoplot(aggts(tourism.hts, levels = 2)) + autolayer(aggts(fc, levels = 2)) + ylab("Zones") +
+    theme(legend.position = "none")
+  gridExtra::grid.arrange(p0, p1, p2, ncol = 1)
+}
+plot_levels(fc_bu, "Bottom-up ARIMA forecasts")
+```
+
+#### Python
+
+```{python ex2-py}
+ids = S_vis["unique_id"].tolist()
+Yhat, Yfit = c10.base_forecasts(Y_vis, AutoARIMA(season_length=4), h=8)
+rec = HierarchicalReconciliation(reconcilers=[BottomUp(), MinTrace(method="wls_var"), MinTrace(method="mint_shrink")]).reconcile(
+    Y_hat_df=Yhat, Y_df=Yfit, S_df=S_vis, tags=tags_vis)
+hist = c10.to_wide(Y_vis, "y", ids)
+def plot_levels(col, title):
+    fw = c10.to_wide(rec, col, ids)
+    fig, axes = plt.subplots(3, 1, figsize=(9, 9), sharex=True)
+    for ax, cols, lab in zip(axes, [ids[:1], ids[1:7], ids[7:]], ["Total", "States", "Zones"]):
+        for k, c in enumerate(cols):
+            p_ = ax.plot(hist.index, hist[c], lw=0.8, color=f"C{k % 10}")
+            p_ = ax.plot(fw.index, fw[c], lw=1.6, color=f"C{k % 10}")
+        p_ = ax.set_ylabel(lab)
+    p_ = axes[0].set_title(title)
+    plt.tight_layout()
+    plt.show()
+plot_levels("AutoARIMA/BottomUp", "Bottom-up ARIMA forecasts")
+```
+
+The bottom-up forecasts continue each zone's seasonal pattern and, summed, give sensible state and
+national forecasts. But the noisy zone-level ARIMA models produce a rather flat national forecast that
+does not fully pick up the recent upturn in total visitor nights, so I am only partly satisfied —
+information visible at the top is ignored.
+
+# Exercise 3 — ARIMA on the aggregate series vs. bottom-up
+
+### Model the Total directly {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3}
+total <- aggts(tourism.hts, levels = 0)
+(fit_total <- auto.arima(total))
+fc_total <- forecast(fit_total, h = 8)
+autoplot(fc_total) + autolayer(aggts(fc_bu, levels = 0), series = "Bottom-up") +
+  ylab("Total visitor nights (millions)")
+cbind(ARIMA_total = fc_total$mean, Bottom_up = aggts(fc_bu, levels = 0))
+```
+
+#### Python
+
+```{python ex3-py}
+total = hist["Total"]
+fit_total = AutoARIMA(season_length=4).fit(total.to_numpy())
+from statsforecast.arima import arima_string
+print(arima_string(fit_total.model_))
+p = fit_total.predict(h=8, level=[80, 95])
+bu = c10.to_wide(rec, "AutoARIMA/BottomUp", ids)["Total"]
+fig, ax = plt.subplots()
+p_ = ax.plot(total.index, total, color="black")
+p_ = ax.fill_between(bu.index, p["lo-95"], p["hi-95"], alpha=0.2, color="C0")
+p_ = ax.plot(bu.index, p["mean"], color="C0", label="ARIMA on Total")
+p_ = ax.plot(bu.index, bu, color="C1", label="Bottom-up")
+p_ = ax.legend()
+plt.show()
+pd.DataFrame({"ARIMA_total": p["mean"], "Bottom_up": bu.to_numpy()}, index=bu.index).round(2)
+```
+
+The Total has a clear seasonal pattern and a recent upward trend, and a seasonal ARIMA (with drift or a
+seasonal difference) fitted to it follows that trend. Its forecasts are higher than the bottom-up ones,
+which miss the upturn because it is weak and buried in noise in each individual zone.
+
+# Exercise 4 — Optimally reconciled forecasts
+
+### Optimal (WLS, MinT) vs. bottom-up {.tabset .tabset-pills}
+
+#### R
+
+```{r ex4, fig.height=9}
+fc_opt  <- forecast(tourism.hts, h = 8, method = "comb", weights = "wls", fmethod = "arima")
+fc_mint <- forecast(tourism.hts, h = 8, method = "comb", weights = "mint", covariance = "shr", fmethod = "arima")
+plot_levels(fc_opt, "Optimally reconciled (WLS) ARIMA forecasts")
+round(cbind(Base_total = fc_total$mean, BU = aggts(fc_bu, 0), WLS = aggts(fc_opt, 0),
+            MinT = aggts(fc_mint, 0)), 2)
+```
+
+#### Python
+
+```{python ex4-py}
+plot_levels("AutoARIMA/MinTrace_method-wls_var", "Optimally reconciled (WLS) ARIMA forecasts")
+pd.DataFrame({"Base_total": p["mean"],
+              "BU": c10.to_wide(rec, "AutoARIMA/BottomUp", ids)["Total"].to_numpy(),
+              "WLS": c10.to_wide(rec, "AutoARIMA/MinTrace_method-wls_var", ids)["Total"].to_numpy(),
+              "MinT": c10.to_wide(rec, "AutoARIMA/MinTrace_method-mint_shrink", ids)["Total"].to_numpy()},
+             index=bu.index).round(2)
+```
+
+The optimally reconciled forecasts sit between the base forecast of the Total and the bottom-up sum:
+they combine information from **all** levels, so the trend that is clear at the national level is passed
+down to the states and zones (raising them slightly), while zone-level patterns still shape the bottom.
+Bottom-up uses only the 20 noisy zone forecasts; the reconciled forecasts weight each level by how well it
+can be forecast (WLS: by its residual variance).
+
+# Exercise 5 — Test set comparison (last two years)
+
+### Bottom-up, top-down and optimal on 2015–2016 {.tabset .tabset-pills}
+
+#### R
+
+```{r ex5}
+train <- window(tourism.hts, end = c(2014, 4)); test <- window(tourism.hts, start = 2015)
+fcs <- list(
+  "Bottom-up"            = forecast(train, h = 8, method = "bu",    fmethod = "arima"),
+  "Top-down (fc props)"  = forecast(train, h = 8, method = "tdfp",  fmethod = "arima"),
+  "Top-down (gsa)"       = forecast(train, h = 8, method = "tdgsa", fmethod = "arima"),
+  "Optimal (WLS)"        = forecast(train, h = 8, method = "comb", weights = "wls", fmethod = "arima"),
+  "Optimal (MinT shr)"   = forecast(train, h = 8, method = "comb", weights = "mint", covariance = "shr", fmethod = "arima"))
+lev <- list(Total = 1, States = 2:7, Zones = 8:27, All = 1:27)
+tab <- t(sapply(fcs, function(f) {
+  a <- accuracy.gts(f, test)            # rows: ME, RMSE, MAE, MAPE, MPE, MASE; one column per series
+  unlist(lapply(lev, function(i) c(RMSE = mean(a["RMSE", i]), MASE = mean(a["MASE", i]))))
+}))
+round(tab, 3)
+```
+
+#### Python
+
+```{python ex5-py}
+tr = Y_vis[Y_vis["ds"] < "2015-01-01"]
+te = c10.to_wide(Y_vis[Y_vis["ds"] >= "2015-01-01"], "y", ids)
+Yh, Yf = c10.base_forecasts(tr, AutoARIMA(season_length=4), h=8)
+recs = [BottomUp(), TopDown(method="forecast_proportions"), TopDown(method="average_proportions"),
+        MinTrace(method="wls_var"), MinTrace(method="mint_shrink")]
+labs = ["Bottom-up", "Top-down (fc props)", "Top-down (gsa)", "Optimal (WLS)", "Optimal (MinT shr)"]
+rr = HierarchicalReconciliation(reconcilers=recs).reconcile(Y_hat_df=Yh, Y_df=Yf, S_df=S_vis, tags=tags_vis)
+cols = [c for c in rr.columns if c.startswith("AutoARIMA/")]
+levs = {"Total": ids[:1], "States": ids[1:7], "Zones": ids[7:], "All": ids}
+trw = c10.to_wide(tr, "y", ids)
+out = {}
+for lab, col in zip(labs, cols):
+    a = c10.group_accuracy(c10.to_wide(rr, col, ids), te, trw, levs)
+    out[lab] = {f"{l}.{k}": a.loc[l, k] for l in levs for k in ["RMSE", "MASE"]}
+pd.DataFrame(out).T.round(3)
+```
+
+Note: `accuracy.gts()` scales MASE by the in-sample *seasonal* naïve errors; `c10.group_accuracy()` does
+the same (m = 4), so the two tables are comparable up to differences in the base ARIMA models.
+
+Results (both languages agree on the ranking): **top-down with forecast proportions** is the most accurate
+method at every level over 2015–16; the historical-proportion top-down (gsa) ties it for the Total (same
+base forecast) but is the worst for states and zones; **bottom-up** is the worst for the Total; the optimal
+combinations (WLS, MinT) are slightly better than bottom-up overall but do not beat forecast-proportion
+top-down on this particular test period. So no method wins everywhere: reconciliation is a robust default,
+but it is worth checking alternatives on a hold-out sample, as done here.
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts. <https://otexts.com/fpp2/>*
