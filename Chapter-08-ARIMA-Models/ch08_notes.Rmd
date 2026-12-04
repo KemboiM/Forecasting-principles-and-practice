@@ -1,0 +1,1089 @@
+---
+title: "Chapter 8 — ARIMA models"
+subtitle: "Study notes in R and Python · Forecasting: Principles and Practice (2nd ed.)"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: false
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+library(urca)
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch08 as c8          # Chapter 8 helpers: Arima, auto.arima, ggtsdisplay, kpss, ndiffs ...
+plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+```
+
+> **Acknowledgement.** These are my personal study notes for **Chapter 8** of
+> *Forecasting: Principles and Practice* (2nd ed.) by **Rob J Hyndman and George
+> Athanasopoulos** (OTexts, 2018, <https://otexts.com/fpp2/>). I follow the authors'
+> teaching section by section; the ideas, structure, datasets and exercises are theirs.
+> The explanations are summarised in my own words, and every code step is shown twice:
+> **R** (as in the book) and **Python** (my translation).
+
+# Learning goals
+
+* Understand **stationarity**, and make a series stationary by **transformations and differencing**.
+* Use **unit-root tests** (KPSS) and `ndiffs()` / `nsdiffs()` to choose the number of differences.
+* Read and write models in **backshift notation**.
+* Know **AR**, **MA**, **ARMA** and **ARIMA(p,d,q)** models, and how the constant changes the long-run forecasts.
+* Choose orders from **ACF/PACF plots** and with **AICc** (`auto.arima()`).
+* Fit **seasonal ARIMA(p,d,q)(P,D,Q)m** models, check residuals, forecast.
+* Compare **ARIMA vs ETS** fairly (time-series cross-validation or a test set — *not* AICc).
+
+**Python tools in this chapter.** `fpp_ch08.arima()` reproduces R's `Arima()` (exact maximum
+likelihood, so coefficients match R); `fpp_ch08.auto_arima()` wraps `statsforecast`'s
+`AutoARIMA` (a port of `auto.arima()`); `fpp_ch08.tsdisplay()` = `ggtsdisplay()`;
+`fpp_ch08.kpss()`, `ndiffs()`, `nsdiffs()` = the R unit-root helpers.
+
+# 8.1 Stationarity and differencing
+
+A **stationary** time series has properties that do not depend on *when* you look at it:
+no trend, no seasonality, roughly constant variance. (Cycles are allowed — their timing is not predictable.)
+White noise is stationary. A stationary series' time plot looks "horizontal" with constant spread.
+
+### Which of these are stationary? (Figure 8.1) {.tabset .tabset-pills}
+
+Seasonality rules out (d), (h), (i); trends and changing levels rule out (a), (c), (e), (f), (i);
+increasing variance rules out (i). Only **(b)** and **(g)** are stationary — the lynx data have
+*aperiodic* cycles, which do not break stationarity.
+
+#### R
+
+```{r fig81, fig.height=7}
+p <- list(
+  autoplot(goog200) + ggtitle("(a) Google price"),
+  autoplot(diff(goog200)) + ggtitle("(b) Daily change in Google price"),
+  autoplot(strikes) + ggtitle("(c) Strikes in the US"),
+  autoplot(hsales) + ggtitle("(d) Sales of new one-family houses"),
+  autoplot(eggs) + ggtitle("(e) Price of a dozen eggs"),
+  autoplot(pigs) + ggtitle("(f) Pigs slaughtered in Victoria"),
+  autoplot(lynx) + ggtitle("(g) Lynx trapped"),
+  autoplot(beer) + ggtitle("(h) Australian beer production"),
+  autoplot(elec) + ggtitle("(i) Australian electricity production"))
+p <- lapply(p, function(g) g + xlab("") + ylab("") + theme(plot.title = element_text(size = 9)))
+gridExtra::grid.arrange(grobs = p, ncol = 3)
+```
+
+#### Python
+
+```{python fig81-py, fig.height=7}
+series = [("goog200", "(a) Google price"), (None, "(b) Daily change in Google price"),
+          ("strikes", "(c) Strikes in the US"), ("hsales", "(d) Sales of new one-family houses"),
+          ("eggs", "(e) Price of a dozen eggs"), ("pigs", "(f) Pigs slaughtered in Victoria"),
+          ("lynx", "(g) Lynx trapped"), ("beer", "(h) Australian beer production"),
+          ("elec", "(i) Australian electricity production")]
+fig, axes = plt.subplots(3, 3, figsize=(10, 7))
+goog200 = fpp.load("goog200")
+for ax, (name, title) in zip(axes.ravel(), series):
+    y = c8.diff(goog200) if name is None else fpp.load(name)
+    ax.plot(fpp.ts_time(y), y.to_numpy(), lw=0.8)
+    ax.set_title(title, fontsize=9)
+plt.tight_layout(); plt.show()
+```
+
+## Differencing
+
+**Differencing** — computing $y'_t = y_t - y_{t-1}$ — removes changes in the *level* and so removes
+trend (and seasonality, if done at the seasonal lag). **Transformations** (logs) stabilise the
+*variance*. The ACF helps: a non-stationary series has an ACF that decays **slowly** and a large,
+positive $r_1$; a stationary series' ACF drops to zero quickly.
+
+### ACF of the Google price and of its daily changes (Figure 8.2) {.tabset .tabset-pills}
+
+The differenced series looks like white noise: the Ljung-Box test has a large p-value
+(Q\* = 11.0, p = 0.36 for 10 lags).
+
+#### R
+
+```{r goog-acf}
+gridExtra::grid.arrange(ggAcf(goog200) + ggtitle("ACF of goog200"),
+                        ggAcf(diff(goog200)) + ggtitle("ACF of diff(goog200)"), ncol = 2)
+Box.test(diff(goog200), lag = 10, type = "Ljung-Box")
+```
+
+#### Python
+
+```{python goog-acf-py}
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.5))
+ax_ = fpp.acf_plot(goog200, ax=ax[0], title="ACF of goog200")
+ax_ = fpp.acf_plot(c8.diff(goog200), ax=ax[1], title="ACF of diff(goog200)")
+plt.tight_layout(); plt.show()
+fpp.ljung_box(c8.diff(goog200), lag=10, df=0)
+```
+
+### Random walk model
+
+If the differenced series is white noise, $y_t - y_{t-1} = \varepsilon_t$, i.e. $y_t = y_{t-1} + \varepsilon_t$:
+a **random walk**. Random walks have long periods of apparent trends up or down and sudden,
+unpredictable changes of direction. Their forecasts equal the last observation — the **naïve**
+method of Chapter 3. With a non-zero mean change $c$, $y_t = c + y_{t-1} + \varepsilon_t$ is a
+**random walk with drift** (the drift method).
+
+**Second-order differencing** ($y''_t = y_t - 2y_{t-1} + y_{t-2}$) models the *change in the changes*;
+it is rarely needed beyond that.
+
+**Seasonal differencing** ($y'_t = y_t - y_{t-m}$, "lag-$m$ differences") removes a stable seasonal
+pattern. If the seasonally differenced data are white noise, the forecasts equal the last
+season's values — the **seasonal naïve** method.
+
+### Seasonal differencing of log antidiabetic drug sales (Figure 8.3) {.tabset .tabset-pills}
+
+A log transformation stabilises the variance, then a lag-12 difference removes the seasonality.
+
+#### R
+
+```{r a10-sdiff, fig.height=6}
+cbind("Sales ($million)" = a10, "Monthly log sales" = log(a10),
+      "Annual change in log sales" = diff(log(a10), 12)) %>%
+  autoplot(facets = TRUE) + xlab("Year") + ylab("") + ggtitle("Antidiabetic drug sales")
+```
+
+#### Python
+
+```{python a10-sdiff-py, fig.height=6}
+a10 = fpp.load("a10")
+la10 = np.log(a10); la10.attrs = dict(a10.attrs)
+d = pd.DataFrame({"Sales ($million)": a10, "Monthly log sales": la10,
+                  "Annual change in log sales": c8.diff(la10, 12)})
+d.attrs = dict(a10.attrs)
+ax_ = fpp.autoplot(d, facets=True, title="Antidiabetic drug sales", xlab="Year")
+plt.show()
+```
+
+### Log, seasonal and first differences of US electricity generation (Figure 8.4) {.tabset .tabset-pills}
+
+The seasonally differenced logged series still wanders, so a further first difference is taken.
+**Do the seasonal difference first**: sometimes the result is already stationary. Whatever
+differences are used, they should be *interpretable* (lag-1 = change between consecutive
+observations, lag-$m$ = change between years).
+
+#### R
+
+```{r usmelec-diff, fig.height=7}
+cbind("Billion kWh" = usmelec, "Logs" = log(usmelec),
+      "Seasonally\n differenced logs" = diff(log(usmelec), 12),
+      "Doubly\n differenced logs" = diff(diff(log(usmelec), 12), 1)) %>%
+  autoplot(facets = TRUE) + xlab("Year") + ylab("") + ggtitle("Monthly US net electricity generation")
+```
+
+#### Python
+
+```{python usmelec-diff-py, fig.height=7}
+usmelec = fpp.load("usmelec")
+lu = np.log(usmelec); lu.attrs = dict(usmelec.attrs)
+slu = c8.diff(lu, 12)
+d = pd.DataFrame({"Billion kWh": usmelec, "Logs": lu, "Seasonally differenced logs": slu,
+                  "Doubly differenced logs": c8.diff(slu, 1)})
+d.attrs = dict(usmelec.attrs)
+ax_ = fpp.autoplot(d, facets=True, title="Monthly US net electricity generation", xlab="Year")
+plt.show()
+```
+
+## Unit root tests
+
+Unit-root tests decide objectively whether differencing is needed. The book uses the
+**KPSS test**: the null hypothesis is that the data are **stationary**; small p-values (a test
+statistic above the critical value) mean differencing is required.
+
+### KPSS test on the Google price (before and after differencing) {.tabset .tabset-pills}
+
+The raw statistic (10.72) is far above the 1% critical value (0.739) → not stationary.
+After one difference it is tiny (0.032) → stationary.
+
+#### R
+
+```{r kpss}
+goog %>% ur.kpss() %>% summary()
+goog %>% diff() %>% ur.kpss() %>% summary()
+```
+
+#### Python
+
+```{python kpss-py}
+goog = fpp.load("goog")
+pd.DataFrame({"goog": c8.kpss(goog), "diff(goog)": c8.kpss(c8.diff(goog))}).round(4)
+```
+
+### How many differences? `ndiffs()` and `nsdiffs()` {.tabset .tabset-pills}
+
+`ndiffs()` repeats KPSS tests to find the number of first differences;
+`nsdiffs()` uses the seasonal strength $F_S$ (Section 6.7) and recommends one seasonal
+difference if $F_S > 0.64$. For log `usmelec`: one seasonal difference, then one first difference.
+
+#### R
+
+```{r ndiffs}
+ndiffs(goog)
+usmelec %>% log() %>% nsdiffs()
+usmelec %>% log() %>% diff(lag = 12) %>% ndiffs()
+```
+
+#### Python
+
+```{python ndiffs-py}
+print("ndiffs(goog)                     :", c8.ndiffs(goog))
+print("nsdiffs(log(usmelec))            :", c8.nsdiffs(lu))
+print("ndiffs(diff(log(usmelec), 12))   :", c8.ndiffs(slu))
+```
+
+# 8.2 Backshift notation
+
+The **backshift operator** $B$ shifts data back one period: $By_t = y_{t-1}$, $B^2 y_t = y_{t-2}$,
+and $B^{m}y_t = y_{t-m}$ (same season last year). Differences become polynomials in $B$:
+
+* first difference: $y'_t = (1-B)y_t$
+* second-order difference: $y''_t = (1-B)^2 y_t = (1 - 2B + B^2)y_t$
+* $d$-th order difference: $(1-B)^d y_t$
+* seasonal then first difference: $(1-B)(1-B^m)y_t = (1 - B - B^m + B^{m+1})y_t = y_t - y_{t-1} - y_{t-m} + y_{t-m-1}$
+
+The algebra of $B$ is ordinary polynomial algebra, which makes combined models easy to write down.
+
+### Check the algebra numerically {.tabset .tabset-pills}
+
+$(1-B)(1-B^{12})y_t$ written out term-by-term equals `diff(diff(y, 12))`.
+
+#### R
+
+```{r backshift}
+y <- log(usmelec)
+manual <- y - stats::lag(y, -1) - stats::lag(y, -12) + stats::lag(y, -13)
+all.equal(as.numeric(manual), as.numeric(diff(diff(y, 12))))
+```
+
+#### Python
+
+```{python backshift-py}
+y = np.log(usmelec.to_numpy())
+manual = y[13:] - y[12:-1] - y[1:-12] + y[:-13]
+np.allclose(manual, np.diff(y[12:] - y[:-12]))
+```
+
+# 8.3 Autoregressive models
+
+An **AR(p)** model regresses the variable on its own past values:
+$$y_t = c + \phi_1 y_{t-1} + \phi_2 y_{t-2} + \dots + \phi_p y_{t-p} + \varepsilon_t .$$
+Changing $\phi$'s gives very different patterns; changing $\varepsilon_t$ changes the scale, not the pattern.
+
+* AR(1): $\phi_1 = 0$ → white noise; $\phi_1 = 1, c = 0$ → random walk; $\phi_1 = 1, c \ne 0$ → random walk with drift;
+  $\phi_1 < 0$ → oscillates around the mean.
+* We normally restrict AR models to **stationary** data: AR(1) needs $-1 < \phi_1 < 1$;
+  AR(2) needs $-1 < \phi_2 < 1$, $\phi_1 + \phi_2 < 1$, $\phi_2 - \phi_1 < 1$.
+
+### Simulated AR(1) and AR(2) series (Figure 8.5) {.tabset .tabset-pills}
+
+Left: AR(1) $y_t = 18 - 0.8y_{t-1} + \varepsilon_t$. Right: AR(2) $y_t = 8 + 1.3y_{t-1} - 0.7y_{t-2} + \varepsilon_t$
+(errors $N(0,1)$, 100 observations). *(Random draws differ between R and Python.)*
+
+#### R
+
+```{r sim-ar}
+set.seed(8)
+ar1 <- 10 + arima.sim(list(ar = -0.8), n = 100)         # mean = 18 / (1 + 0.8) = 10
+ar2 <- 20 + arima.sim(list(ar = c(1.3, -0.7)), n = 100) # mean = 8 / (1 - 1.3 + 0.7) = 20
+gridExtra::grid.arrange(autoplot(ar1) + ggtitle("AR(1)"), autoplot(ar2) + ggtitle("AR(2)"), ncol = 2)
+```
+
+#### Python
+
+```{python sim-ar-py}
+from statsmodels.tsa.arima_process import ArmaProcess
+np.random.seed(8)
+# ArmaProcess uses lag polynomials: AR coefficients are entered with the opposite sign
+ar1 = 10 + ArmaProcess(ar=[1, 0.8], ma=[1]).generate_sample(nsample=100, burnin=100)
+ar2 = 20 + ArmaProcess(ar=[1, -1.3, 0.7], ma=[1]).generate_sample(nsample=100, burnin=100)
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.5))
+ax_ = ax[0].plot(ar1), ax[0].set_title("AR(1)"), ax[1].plot(ar2), ax[1].set_title("AR(2)")
+plt.tight_layout(); plt.show()
+```
+
+# 8.4 Moving average models
+
+An **MA(q)** model uses past forecast *errors* in a regression-like model:
+$$y_t = c + \varepsilon_t + \theta_1\varepsilon_{t-1} + \dots + \theta_q\varepsilon_{t-q}.$$
+(Not to be confused with moving-average *smoothing* of Chapter 6, which estimates the trend-cycle.)
+
+* Any stationary AR(p) can be written as an MA($\infty$).
+* With **invertibility** constraints, an MA(q) can be written as an AR($\infty$) — then the most recent
+  observations get more weight than older ones. MA(1) needs $|\theta_1| < 1$; MA(2) needs
+  $-1 < \theta_2 < 1$, $\theta_2 + \theta_1 > -1$, $\theta_1 - \theta_2 < 1$. R and Python enforce these automatically.
+
+### Simulated MA(1) and MA(2) series (Figure 8.6) {.tabset .tabset-pills}
+
+Left: MA(1) $y_t = 20 + \varepsilon_t + 0.8\varepsilon_{t-1}$. Right: MA(2) $y_t = \varepsilon_t - \varepsilon_{t-1} + 0.8\varepsilon_{t-2}$.
+
+#### R
+
+```{r sim-ma}
+set.seed(8)
+ma1 <- 20 + arima.sim(list(ma = 0.8), n = 100)
+ma2 <- arima.sim(list(ma = c(-1, 0.8)), n = 100)
+gridExtra::grid.arrange(autoplot(ma1) + ggtitle("MA(1)"), autoplot(ma2) + ggtitle("MA(2)"), ncol = 2)
+```
+
+#### Python
+
+```{python sim-ma-py}
+np.random.seed(8)
+ma1 = 20 + ArmaProcess(ar=[1], ma=[1, 0.8]).generate_sample(nsample=100)
+ma2 = ArmaProcess(ar=[1], ma=[1, -1, 0.8]).generate_sample(nsample=100)
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.5))
+ax_ = ax[0].plot(ma1), ax[0].set_title("MA(1)"), ax[1].plot(ma2), ax[1].set_title("MA(2)")
+plt.tight_layout(); plt.show()
+```
+
+# 8.5 Non-seasonal ARIMA models
+
+Combining differencing, autoregression and a moving average gives **ARIMA(p,d,q)**
+(*AutoRegressive Integrated Moving Average*):
+$$y'_t = c + \phi_1 y'_{t-1} + \dots + \phi_p y'_{t-p} + \theta_1\varepsilon_{t-1} + \dots + \theta_q\varepsilon_{t-q} + \varepsilon_t,$$
+where $y'_t$ is the series differenced $d$ times. In backshift notation:
+$$(1-\phi_1B - \dots - \phi_pB^p)\,(1-B)^d y_t = c + (1 + \theta_1B + \dots + \theta_qB^q)\varepsilon_t .$$
+
+| Model | ARIMA form |
+|---|---|
+| White noise | ARIMA(0,0,0) |
+| Random walk | ARIMA(0,1,0) with no constant |
+| Random walk with drift | ARIMA(0,1,0) with a constant |
+| Autoregression | ARIMA(p,0,0) |
+| Moving average | ARIMA(0,0,q) |
+
+### US consumption expenditure (Figure 8.7) and an automatic model {.tabset .tabset-pills}
+
+The book's call `auto.arima(uschange[,"Consumption"])` returned ARIMA(2,0,2). Current versions of
+`forecast` also search *seasonal* terms for this quarterly series and return
+ARIMA(1,0,3)(1,0,1)[4]; with `seasonal = FALSE` the stepwise search gives ARIMA(1,0,3) with mean.
+`statsforecast` agrees on the non-seasonal model.
+
+#### R
+
+```{r uschange}
+autoplot(uschange[, "Consumption"]) + xlab("Year") + ylab("Quarterly percentage change")
+(fit <- auto.arima(uschange[, "Consumption"], seasonal = FALSE))
+fit %>% forecast(h = 10) %>% autoplot(include = 80)
+```
+
+#### Python
+
+```{python uschange-py}
+cons = fpp.load("uschange")["Consumption"]
+cons.attrs = dict(fpp.load("uschange").attrs)
+ax_ = fpp.autoplot(cons, xlab="Year", ylab="Quarterly percentage change"); plt.show()
+fit = c8.auto_arima(cons, seasonal=False)
+c8.describe(fit)
+ax_ = fpp.plot_forecast(c8.as_forecast(fit, h=10), include=80); plt.show()
+```
+
+### Understanding ARIMA models: the constant
+
+`auto.arima()` picks $c$ and the orders; the long-run forecasts depend on $c$ and $d$:
+
+| | $d = 0$ | $d = 1$ | $d = 2$ |
+|---|---|---|---|
+| $c = 0$ | go to **zero** | go to a non-zero **constant** | follow a **straight line** |
+| $c \ne 0$ | go to the **mean** of the data | follow a **straight line** | follow a **quadratic trend** |
+
+The higher $d$, the faster the prediction intervals widen (for $d = 0$ the long-term forecast
+standard deviation goes to the standard deviation of the historical data). For cycles, $p \ge 2$
+is needed, with complex roots: for AR(2), cycles occur when $\phi_1^2 + 4\phi_2 < 0$, with average
+period $2\pi / \arccos\!\big(-\phi_1(1-\phi_2)/(4\phi_2)\big)$.
+
+### ACF and PACF plots (Figures 8.8–8.10)
+
+Choosing $p$ and $q$ from a time plot is hard; the **ACF** and **PACF** help.
+The partial autocorrelation $\alpha_k$ measures the relationship between $y_t$ and $y_{t-k}$
+*after removing* the effects of lags $1, \dots, k-1$ (it equals the last coefficient of an AR(k) fit).
+
+* **ARIMA(p,d,0)**: ACF decays exponentially or is sinusoidal; PACF has a **significant spike at lag p** and none beyond.
+* **ARIMA(0,d,q)**: PACF decays exponentially or is sinusoidal; ACF has a **significant spike at lag q** and none beyond.
+
+### ACF/PACF of US consumption and an ARIMA(3,0,0) {.tabset .tabset-pills}
+
+The PACF has three significant spikes then nothing → **ARIMA(3,0,0)**. Its AICc (340.67) beats
+the automatic model's (342.08). `auto.arima()` finds it once the search is exhaustive
+(`stepwise = FALSE, approximation = FALSE`) — and so does `statsforecast`.
+
+#### R
+
+```{r us-acf}
+gridExtra::grid.arrange(ggAcf(uschange[, "Consumption"], main = ""),
+                        ggPacf(uschange[, "Consumption"], main = ""), ncol = 2)
+(fit2 <- Arima(uschange[, "Consumption"], order = c(3, 0, 0)))
+(fit3 <- auto.arima(uschange[, "Consumption"], seasonal = FALSE,
+                    stepwise = FALSE, approximation = FALSE))
+```
+
+#### Python
+
+```{python us-acf-py}
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.5))
+ax_ = fpp.acf_plot(cons, ax=ax[0], title="ACF"), fpp.acf_plot(cons, pacf=True, ax=ax[1], title="PACF")
+plt.tight_layout(); plt.show()
+fit2 = c8.arima(cons, order=(3, 0, 0)); c8.describe(fit2)
+fit3 = c8.auto_arima(cons, seasonal=False, stepwise=False, approximation=False); c8.describe(fit3)
+```
+
+# 8.6 Estimation and order selection
+
+**Maximum likelihood estimation (MLE)** finds the parameters that make the observed data most
+probable; for ARIMA it is similar to minimising $\sum \varepsilon_t^2$. Different software
+(and different optimisers) can give slightly different estimates.
+
+**Information criteria** for choosing $p$ and $q$ (with $k = 1$ if $c \ne 0$, else 0):
+$$\text{AIC} = -2\log L + 2(p+q+k+1), \qquad
+\text{AICc} = \text{AIC} + \frac{2(p+q+k+1)(p+q+k+2)}{T-p-q-k-2}, \qquad
+\text{BIC} = \text{AIC} + [\log T - 2](p+q+k+1).$$
+**Important:** information criteria cannot choose $d$ — differencing changes the data the likelihood
+is computed on. Choose $d$ first (unit-root tests), then compare models with AICc.
+
+### Compare candidate models by AICc {.tabset .tabset-pills}
+
+#### R
+
+```{r aicc-table}
+cands <- list(c(3,0,0), c(2,0,2), c(1,0,3), c(1,0,0), c(0,0,3))
+data.frame(model = sapply(cands, function(o) paste0("ARIMA(", paste(o, collapse = ","), ")")),
+           AICc = sapply(cands, function(o) Arima(uschange[, "Consumption"], order = o)$aicc)) -> tab
+tab[order(tab$AICc), ]
+```
+
+#### Python
+
+```{python aicc-table-py}
+cands = [(3, 0, 0), (2, 0, 2), (1, 0, 3), (1, 0, 0), (0, 0, 3)]
+pd.DataFrame({"model": [f"ARIMA{o}".replace(" ", "") for o in cands],
+              "AICc": [c8.arima(cons, order=o).model_["aicc"] for o in cands]}
+             ).sort_values("AICc").round(2)
+```
+
+# 8.7 ARIMA modelling in R
+
+**How `auto.arima()` works** (Hyndman–Khandakar algorithm):
+
+1. Choose $d$ ($0 \le d \le 2$) with repeated KPSS tests.
+2. Fit four starting models — ARIMA(0,d,0), ARIMA(2,d,2), ARIMA(1,d,0), ARIMA(0,d,1) (with a constant
+   unless $d = 2$) — plus ARIMA(0,d,0) without a constant.
+3. Take the best (smallest AICc) as the current model.
+4. Try variations: $p$ and/or $q$ ± 1, and include/exclude $c$. Keep the best and repeat until no
+   lower AICc is found.
+
+Shortcuts (`stepwise = TRUE`, `approximation = TRUE`) speed it up but can miss the minimum-AICc model.
+Use `Arima()` (not base `arima()`) when choosing orders yourself — it allows a constant with
+differencing and its likelihood is comparable with `auto.arima()`'s.
+
+**Modelling procedure.** (1) Plot the data, find unusual observations; (2) transform (Box-Cox)
+if needed to stabilise variance; (3) difference until stationary; (4) examine ACF/PACF —
+is ARIMA(p,d,0) or (0,d,q) appropriate?; (5) try the chosen models, compare AICc;
+(6) check residuals (ACF + portmanteau test) — if not white noise, try another model;
+(7) forecast. (`auto.arima()` automates steps 3–5.)
+
+### Example: seasonally adjusted electrical equipment orders (Figures 8.12–8.13) {.tabset .tabset-pills}
+
+No transformation is needed; the differenced series looks stationary; its PACF suggests AR(3).
+
+#### R
+
+```{r eeadj}
+elecequip %>% stl(s.window = "periodic") %>% seasadj() -> eeadj
+autoplot(eeadj) + ylab("Seasonally adjusted new orders index")
+eeadj %>% diff() %>% ggtsdisplay(main = "")
+```
+
+#### Python
+
+```{python eeadj-py}
+elecequip = fpp.load("elecequip")
+eeadj = c8.stl_periodic_adj(elecequip)
+ax_ = fpp.autoplot(eeadj, ylab="Seasonally adjusted new orders index"); plt.show()
+ax_ = c8.tsdisplay(c8.diff(eeadj)); plt.show()
+```
+
+### Fit ARIMA(3,1,0) and variations; check residuals; forecast (Figures 8.14–8.15) {.tabset .tabset-pills}
+
+ARIMA(3,1,1) has a slightly smaller AICc than ARIMA(3,1,0), (4,1,0) and (2,1,0). Its residuals
+are consistent with white noise (Ljung-Box p ≈ 0.3).
+
+#### R
+
+```{r eeadj-fit}
+cands <- list(c(3,1,0), c(4,1,0), c(2,1,0), c(3,1,1))
+sapply(cands, function(o) Arima(eeadj, order = o)$aicc) %>%
+  setNames(sapply(cands, function(o) paste0("ARIMA(", paste(o, collapse = ","), ")")))
+(fit <- Arima(eeadj, order = c(3, 1, 1)))
+checkresiduals(fit)
+autoplot(forecast(fit))
+```
+
+#### Python
+
+```{python eeadj-fit-py}
+cands = [(3, 1, 0), (4, 1, 0), (2, 1, 0), (3, 1, 1)]
+print(pd.Series({f"ARIMA{o}".replace(" ", ""): c8.arima(eeadj, order=o).model_["aicc"] for o in cands}).round(3))
+fit_ee = c8.arima(eeadj, order=(3, 1, 1)); c8.describe(fit_ee)
+ax_ = c8.check(fit_ee)
+ax_ = fpp.plot_forecast(c8.as_forecast(fit_ee, h=24)); plt.show()
+```
+
+### auto.arima on the same data {.tabset .tabset-pills}
+
+With default settings (approximation is used because $T > 150$) the search stops at ARIMA(3,1,0);
+with `approximation = FALSE` it finds ARIMA(3,1,1). Python behaves the same way.
+
+#### R
+
+```{r eeadj-auto}
+auto.arima(eeadj)
+auto.arima(eeadj, approximation = FALSE)
+```
+
+#### Python
+
+```{python eeadj-auto-py}
+print(c8.model_name(c8.auto_arima(eeadj)))                       # R's default: approximation=True here
+print(c8.model_name(c8.auto_arima(eeadj, approximation=False)))
+```
+
+### Understanding constants in R
+
+`Arima()` includes a constant ($c$, reported as the *mean* $\mu$ with $c = \mu(1-\phi_1-\dots-\phi_p)$)
+only when $d = 0$ (`include.mean = TRUE` by default). With $d = 1$ a constant is the **drift**
+(`include.drift = TRUE`). With $d > 1$ no constant is allowed (it would give quadratic or higher trends).
+`auto.arima()` decides automatically whether to include it (`include.constant` overrides).
+
+### Plotting the characteristic roots (Figure 8.16) {.tabset .tabset-pills}
+
+All **inverse** roots must lie inside the unit circle for a stationary, invertible model. Roots close
+to the circle can make forecasts numerically unstable; `Arima()` never returns roots outside it.
+For ARIMA(3,1,1) there are three inverse AR roots and one inverse MA root — all inside.
+
+#### R
+
+```{r roots}
+autoplot(fit)
+```
+
+#### Python
+
+```{python roots-py}
+ax_ = c8.arma_roots_plot(fit_ee); plt.show()
+```
+
+# 8.8 Forecasting
+
+**Point forecasts** — three steps: (1) expand the ARIMA equation so $y_t$ is on the left;
+(2) replace $t$ by $T+h$; (3) replace future observations by their forecasts, future errors by
+zero, and past errors by the residuals.
+
+For ARIMA(3,1,1): $(1-\hat\phi_1B-\hat\phi_2B^2-\hat\phi_3B^3)(1-B)y_t = (1+\hat\theta_1B)\varepsilon_t$ expands to
+$$y_t = (1+\hat\phi_1)y_{t-1} - (\hat\phi_1-\hat\phi_2)y_{t-2} - (\hat\phi_2-\hat\phi_3)y_{t-3} - \hat\phi_3y_{t-4} + \varepsilon_t + \hat\theta_1\varepsilon_{t-1}.$$
+
+### Forecasts by hand vs `forecast()` {.tabset .tabset-pills}
+
+#### R
+
+```{r by-hand}
+phi <- coef(fit)[c("ar1", "ar2", "ar3")]; theta <- coef(fit)["ma1"]
+y <- as.numeric(eeadj); n <- length(y); e <- as.numeric(residuals(fit))
+f1 <- (1 + phi[1]) * y[n] - (phi[1] - phi[2]) * y[n - 1] - (phi[2] - phi[3]) * y[n - 2] -
+      phi[3] * y[n - 3] + theta * e[n]
+f2 <- (1 + phi[1]) * f1 - (phi[1] - phi[2]) * y[n] - (phi[2] - phi[3]) * y[n - 1] - phi[3] * y[n - 2]
+rbind(by_hand = c(f1, f2), forecast = forecast(fit, h = 2)$mean)
+```
+
+#### Python
+
+```{python by-hand-py}
+cf = c8.coefs(fit_ee); p1, p2, p3, th = cf["ar1"], cf["ar2"], cf["ar3"], cf["ma1"]
+y = eeadj.to_numpy(); e = c8.residuals(fit_ee).to_numpy()
+f1 = (1 + p1) * y[-1] - (p1 - p2) * y[-2] - (p2 - p3) * y[-3] - p3 * y[-4] + th * e[-1]
+f2 = (1 + p1) * f1 - (p1 - p2) * y[-1] - (p2 - p3) * y[-2] - p3 * y[-3]
+pd.DataFrame({"by_hand": [f1, f2], "forecast": c8.as_forecast(fit_ee, h=2).mean.to_numpy()},
+             index=["h=1", "h=2"]).T
+```
+
+**Prediction intervals.** The first one is always $\hat y_{T+1|T} \pm 1.96\hat\sigma$ (95%). For
+an MA(q) the $h$-step variance is $\hat\sigma^2[1 + \sum_{i=1}^{h-1}\hat\theta_i^2]$ for $h \le q+1$
+(then constant). In general the intervals come from the MA($\infty$) ($\psi$-weight) form.
+They assume uncorrelated, normally distributed residuals and **ignore parameter and model
+uncertainty**, so they tend to be too narrow; for stationary models ($d = 0$) they converge,
+for $d \ge 1$ they keep growing.
+
+### Check the one-step interval {.tabset .tabset-pills}
+
+#### R
+
+```{r pi-check}
+fc <- forecast(fit, h = 1, level = 95)
+c(lower = fc$lower[1], by_hand = fc$mean[1] - 1.96 * sqrt(fit$sigma2))
+```
+
+#### Python
+
+```{python pi-check-py}
+fc = c8.as_forecast(fit_ee, h=1, level=(95,))
+{"lower": fc.lower[95].iloc[0], "by_hand": fc.mean.iloc[0] - 1.96 * np.sqrt(fit_ee.model_["sigma2"])}
+```
+
+# 8.9 Seasonal ARIMA models
+
+A **seasonal ARIMA** adds seasonal terms: ARIMA$(p,d,q)(P,D,Q)_m$, where the seasonal part uses
+backshifts of the seasonal period $m$. E.g. ARIMA(1,1,1)(1,1,1)$_4$ without constant:
+$$(1-\phi_1B)(1-\Phi_1B^4)(1-B)(1-B^4)y_t = (1+\theta_1B)(1+\Theta_1B^4)\varepsilon_t,$$
+the factors multiplying out into a model with many lagged terms.
+
+**ACF/PACF signatures** appear at the **seasonal lags**: an ARIMA(0,0,0)(0,0,1)$_{12}$ shows a
+spike at lag 12 in the ACF only and exponential decay in the seasonal lags of the PACF;
+an ARIMA(0,0,0)(1,0,0)$_{12}$ shows exponential decay at seasonal lags of the ACF and a single
+spike at lag 12 in the PACF.
+
+### Example: European quarterly retail trade (Figures 8.17–8.19) {.tabset .tabset-pills}
+
+The data are non-stationary with seasonality. After a seasonal difference they still wander,
+so we take a further first difference. The spike at lag 1 (ACF) suggests a non-seasonal MA(1);
+the spike at lag 4 a seasonal MA(1): start with **ARIMA(0,1,1)(0,1,1)$_4$**.
+
+#### R
+
+```{r euretail}
+autoplot(euretail) + ylab("Retail index") + xlab("Year")
+euretail %>% diff(lag = 4) %>% ggtsdisplay()
+euretail %>% diff(lag = 4) %>% diff() %>% ggtsdisplay()
+```
+
+#### Python
+
+```{python euretail-py}
+euretail = fpp.load("euretail")
+ax_ = fpp.autoplot(euretail, ylab="Retail index", xlab="Year"); plt.show()
+ax_ = c8.tsdisplay(c8.diff(euretail, 4)); plt.show()
+ax_ = c8.tsdisplay(c8.diff(c8.diff(euretail, 4), 1)); plt.show()
+```
+
+### Residuals of ARIMA(0,1,1)(0,1,1)$_4$, then improved models (Figures 8.20–8.22) {.tabset .tabset-pills}
+
+Significant residual spikes at lag 2 (and 3) mean extra non-seasonal terms are needed.
+AICc: ARIMA(0,1,2)(0,1,1)$_4$ = 74.27, **ARIMA(0,1,3)(0,1,1)$_4$ = 68.39** (best). Its residuals are white
+noise; forecasts follow the recent trend, with wide intervals because of the two differences.
+
+#### R
+
+```{r euretail-fit}
+euretail %>% Arima(order = c(0, 1, 1), seasonal = c(0, 1, 1)) %>% residuals() %>% ggtsdisplay()
+sapply(1:3, function(q) Arima(euretail, order = c(0, 1, q), seasonal = c(0, 1, 1))$aicc)
+fit3 <- Arima(euretail, order = c(0, 1, 3), seasonal = c(0, 1, 1))
+checkresiduals(fit3)
+fit3 %>% forecast(h = 12) %>% autoplot()
+```
+
+#### Python
+
+```{python euretail-fit-py}
+ax_ = c8.tsdisplay(c8.residuals(c8.arima(euretail, (0, 1, 1), (0, 1, 1)))); plt.show()
+print([round(c8.arima(euretail, (0, 1, q), (0, 1, 1)).model_["aicc"], 2) for q in (1, 2, 3)])
+fit3_eu = c8.arima(euretail, (0, 1, 3), (0, 1, 1)); c8.describe(fit3_eu)
+ax_ = c8.check(fit3_eu)
+ax_ = fpp.plot_forecast(c8.as_forecast(fit3_eu, h=12)); plt.show()
+```
+
+### auto.arima on euretail {.tabset .tabset-pills}
+
+In the book the default (stepwise) search found ARIMA(1,1,2)(0,1,1)$_4$; with the current
+`forecast` it already finds ARIMA(0,1,3)(0,1,1)$_4$. `statsforecast`'s stepwise search stops at
+ARIMA(2,1,0)(0,1,1)$_4$ — but the exhaustive search (`stepwise = FALSE`) finds the same
+ARIMA(0,1,3)(0,1,1)$_4$ in both languages.
+
+#### R
+
+```{r euretail-auto}
+auto.arima(euretail)
+auto.arima(euretail, stepwise = FALSE, approximation = FALSE)
+```
+
+#### Python
+
+```{python euretail-auto-py}
+print(c8.model_name(c8.auto_arima(euretail)))
+print(c8.model_name(c8.auto_arima(euretail, stepwise=False, approximation=False)))
+```
+
+### Example: corticosteroid drug sales in Australia (Figures 8.23–8.24) {.tabset .tabset-pills}
+
+H02 sales grow with increasing variance → take **logs**. The data are strongly seasonal and not
+stationary → **seasonal difference**. In the seasonally differenced logs the PACF has spikes at
+lags 12 and 24 but not in the ACF → seasonal AR(2); spikes at lags 1–3 of the PACF → non-seasonal
+AR(3). Initial candidate: ARIMA(3,0,0)(2,1,0)$_{12}$.
+
+#### R
+
+```{r h02, fig.height=5}
+lh02 <- log(h02)
+cbind("H02 sales (million scripts)" = h02, "Log H02 sales" = lh02) %>%
+  autoplot(facets = TRUE) + xlab("Year") + ylab("")
+lh02 %>% diff(lag = 12) %>% ggtsdisplay(xlab = "Year", main = "Seasonally differenced H02 scripts")
+```
+
+#### Python
+
+```{python h02-py, fig.height=5}
+h02 = fpp.load("h02")
+lh02 = np.log(h02); lh02.attrs = dict(h02.attrs)
+d = pd.DataFrame({"H02 sales (million scripts)": h02, "Log H02 sales": lh02}); d.attrs = dict(h02.attrs)
+ax_ = fpp.autoplot(d, facets=True, xlab="Year"); plt.show()
+ax_ = c8.tsdisplay(c8.diff(lh02, 12), title="Seasonally differenced H02 scripts"); plt.show()
+```
+
+### AICc of candidate seasonal models; residuals of the best (Table, Figure 8.25) {.tabset .tabset-pills}
+
+All candidates have $D = 1$, $d = 0$, so their AICc values are comparable. The best is
+**ARIMA(3,0,1)(0,1,2)$_{12}$** (AICc −485.5). Its residuals show a few significant spikes and fail the
+Ljung-Box test (p ≈ 0.01) — it can still forecast, but the intervals may be a little off.
+
+#### R
+
+```{r h02-aicc}
+mods <- list(c(3,0,1,0,1,2), c(3,0,1,1,1,1), c(3,0,1,0,1,1), c(3,0,1,2,1,0),
+             c(3,0,0,2,1,0), c(3,0,2,2,1,0), c(3,0,1,1,1,0))
+lab <- function(o) sprintf("ARIMA(%d,%d,%d)(%d,%d,%d)[12]", o[1], o[2], o[3], o[4], o[5], o[6])
+data.frame(model = sapply(mods, lab),
+           AICc = sapply(mods, function(o) Arima(h02, order = o[1:3], seasonal = o[4:6], lambda = 0)$aicc))
+(fit_h02 <- Arima(h02, order = c(3, 0, 1), seasonal = c(0, 1, 2), lambda = 0))
+checkresiduals(fit_h02, lag = 36)
+```
+
+#### Python
+
+```{python h02-aicc-py}
+mods = [(3,0,1,0,1,2), (3,0,1,1,1,1), (3,0,1,0,1,1), (3,0,1,2,1,0),
+        (3,0,0,2,1,0), (3,0,2,2,1,0), (3,0,1,1,1,0)]
+lab = lambda o: "ARIMA({},{},{})({},{},{})[12]".format(*o)
+print(pd.DataFrame({"model": [lab(o) for o in mods],
+                    "AICc": [c8.arima(h02, o[:3], o[3:], lambda_=0).model_["aicc"] for o in mods]}).round(2))
+fit_h02 = c8.arima(h02, (3, 0, 1), (0, 1, 2), lambda_=0); c8.describe(fit_h02)
+ax_ = c8.check(fit_h02, lag=36)
+```
+
+### auto.arima, and a test set of the last two years (Table 8.2) {.tabset .tabset-pills}
+
+`auto.arima(h02, lambda = 0)` gives ARIMA(2,1,1)(0,1,2)$_{12}$ today (the book reports
+ARIMA(2,1,3)(0,1,1)$_{12}$); `statsforecast` agrees with today's R. When comparing on a **test set**
+(July 2006 – June 2008) it does not matter how the forecasts were produced, so models with
+different differencing can be compared. The manual ARIMA(3,0,1)(0,1,2)$_{12}$ has the lowest RMSE.
+*(Python uses `engine = "fast"` — statsforecast's optimiser only — for this 14-model loop to keep it quick.
+Its estimates sometimes stop at a slightly lower likelihood than R's, so the RMSEs differ in the third
+decimal and the ordering of these very close models can change; with the default exact engine
+the fixed models reproduce R's numbers.)*
+
+#### R
+
+```{r h02-test}
+auto.arima(h02, lambda = 0)
+tr <- window(h02, end = c(2006, 6)); te <- window(h02, start = c(2006, 7))
+mods2 <- list(c(3,0,1,0,1,2), c(3,0,1,1,1,1), c(2,1,4,0,1,1), c(2,1,3,0,1,1), c(3,0,3,0,1,1),
+              c(2,1,5,0,1,1), c(3,0,1,0,1,1), c(3,0,2,0,1,1), c(3,0,2,2,1,0), c(3,0,1,2,1,0),
+              c(4,0,2,0,1,1), c(4,0,3,0,1,1), c(3,0,0,2,1,0), c(3,0,1,1,1,0))
+rmse <- sapply(mods2, function(o)
+  accuracy(forecast(Arima(tr, order = o[1:3], seasonal = o[4:6], lambda = 0), h = 24), te)["Test set", "RMSE"])
+tab <- data.frame(model = sapply(mods2, lab), RMSE = round(rmse, 4))
+tab[order(tab$RMSE), ]
+```
+
+#### Python
+
+```{python h02-test-py}
+print(c8.model_name(c8.auto_arima(h02, lambda_=0)))
+tr = fpp.window(h02, end=(2006, 6)); te = fpp.window(h02, start=(2006, 7))
+mods2 = [(3,0,1,0,1,2), (3,0,1,1,1,1), (2,1,4,0,1,1), (2,1,3,0,1,1), (3,0,3,0,1,1),
+         (2,1,5,0,1,1), (3,0,1,0,1,1), (3,0,2,0,1,1), (3,0,2,2,1,0), (3,0,1,2,1,0),
+         (4,0,2,0,1,1), (4,0,3,0,1,1), (3,0,0,2,1,0), (3,0,1,1,1,0)]
+rmse = [fpp.accuracy(c8.as_forecast(c8.arima(tr, o[:3], o[3:], lambda_=0, engine="fast"), h=24), te)
+        .loc["Test set", "RMSE"] for o in mods2]
+pd.DataFrame({"model": [lab(o) for o in mods2], "RMSE": np.round(rmse, 4)}).sort_values("RMSE")
+```
+
+### Forecasts from ARIMA(3,0,1)(0,1,2)$_{12}$ (Figure 8.26) {.tabset .tabset-pills}
+
+#### R
+
+```{r h02-fc}
+h02 %>% Arima(order = c(3, 0, 1), seasonal = c(0, 1, 2), lambda = 0) %>% forecast() %>%
+  autoplot() + ylab("H02 sales (million scripts)") + xlab("Year")
+```
+
+#### Python
+
+```{python h02-fc-py}
+ax_ = fpp.plot_forecast(c8.as_forecast(fit_h02, h=24), ylab="H02 sales (million scripts)"); plt.show()
+```
+
+# 8.10 ARIMA vs ETS
+
+It is a myth that ARIMA models are more general than exponential smoothing. *Linear* ETS models are
+special cases of ARIMA, but *non-linear* (multiplicative) ETS models have no ARIMA counterpart, and
+many ARIMA models (all stationary ones) have no ETS counterpart. ETS models with seasonality or a
+non-damped trend have two unit roots; the others have one.
+
+| ETS model | ARIMA equivalent | Parameters |
+|---|---|---|
+| ETS(A,N,N) | ARIMA(0,1,1) | $\theta_1 = \alpha - 1$ |
+| ETS(A,A,N) | ARIMA(0,2,2) | $\theta_1 = \alpha + \beta - 2$, $\theta_2 = 1 - \alpha$ |
+| ETS(A,A$_d$,N) | ARIMA(1,1,2) | $\phi_1 = \phi$, $\theta_1 = \alpha + \phi\beta - 1 - \phi$, $\theta_2 = (1-\alpha)\phi$ |
+| ETS(A,N,A) | ARIMA(0,1,$m$)(0,1,0)$_m$ | |
+| ETS(A,A,A) | ARIMA(0,1,$m+1$)(0,1,0)$_m$ | |
+| ETS(A,A$_d$,A) | ARIMA(1,0,$m+1$)(0,1,0)$_m$ | |
+
+**AICc cannot compare ARIMA with ETS** (different model classes, likelihoods computed differently).
+Use time-series cross-validation or a test set.
+
+### Check one equivalence: ETS(A,N,N) = ARIMA(0,1,1) {.tabset .tabset-pills}
+
+Fitting both to the same series gives $\hat\theta_1 \approx \hat\alpha - 1$ and almost identical forecasts.
+
+#### R
+
+```{r equiv}
+oil2 <- window(oil, start = 1965)
+e <- ets(oil2, model = "ANN"); a <- Arima(oil2, order = c(0, 1, 1))
+c(alpha_minus_1 = unname(e$par["alpha"] - 1), theta1 = unname(coef(a)["ma1"]))
+rbind(ETS = forecast(e, h = 3)$mean, ARIMA = forecast(a, h = 3)$mean)
+```
+
+#### Python
+
+```{python equiv-py}
+from statsforecast.models import AutoETS
+oil2 = fpp.window(fpp.load("oil"), start=1965)
+e = AutoETS(model="ANN").fit(oil2.to_numpy())
+a = c8.arima(oil2, (0, 1, 1))
+print({"alpha_minus_1": float(e.model_["par"][0]) - 1, "theta1": c8.coefs(a)["ma1"]})
+pd.DataFrame({"ETS": e.predict(h=3)["mean"], "ARIMA": c8.as_forecast(a, 3).mean.to_numpy()}).T
+```
+
+### Non-seasonal data: tsCV of ETS vs ARIMA on air passengers (Figure 8.27) {.tabset .tabset-pills}
+
+One-step cross-validated MSE: **ETS 7.86 vs ARIMA 9.62** in R, so ETS is preferred and used to forecast.
+(Python's numbers are similar but not identical, because its automatic searches sometimes choose
+other models on the short training windows.)
+
+#### R
+
+```{r air-cv}
+air <- window(ausair, start = 1990)
+fets <- function(x, h) forecast(ets(x), h = h)
+farima <- function(x, h) forecast(auto.arima(x), h = h)
+e1 <- tsCV(air, fets, h = 1)
+e2 <- tsCV(air, farima, h = 1)
+c(ETS = mean(e1^2, na.rm = TRUE), ARIMA = mean(e2^2, na.rm = TRUE))
+air %>% ets() %>% forecast() %>% autoplot()
+```
+
+#### Python
+
+```{python air-cv-py}
+air = fpp.window(fpp.load("ausair"), start=1990)
+fets = lambda x, h: c8.ets_forecast(x, h)
+farima = lambda x, h: c8.as_forecast(c8.auto_arima(x), h)
+e1 = fpp.tsCV(air, fets, h=1)
+e2 = fpp.tsCV(air, farima, h=1)
+print({"ETS": float(np.nanmean(e1.to_numpy() ** 2)), "ARIMA": float(np.nanmean(e2.to_numpy() ** 2))})
+fc_air = c8.ets_forecast(air, h=10)
+ax_ = fpp.plot_forecast(fc_air, title=f"Forecasts from {fc_air.method}"); plt.show()
+```
+
+### Seasonal data: cement production, training/test split (Figures 8.28–8.30) {.tabset .tabset-pills}
+
+Training set 1988 Q1 – 2007 Q4. R's `auto.arima()` picks ARIMA(1,0,1)(2,1,1)$_4$ with drift
+(the book printed ARIMA(2,0,0)(2,1,1)$_4$ with drift); `ets()` picks ETS(M,N,M). Both have white-noise
+residuals. On the test set ARIMA has the slightly lower RMSE in R, but ETS has the lower MAE/MAPE/MASE;
+the book then forecasts from ETS. Python's `AutoARIMA` picks a different seasonal model
+(ARIMA(1,0,0)(1,1,2)$_4$ with drift), so its test numbers differ a little.
+
+#### R
+
+```{r cement}
+cement <- window(qcement, start = 1988)
+train <- window(cement, end = c(2007, 4))
+(fit.arima <- auto.arima(train))
+checkresiduals(fit.arima)
+(fit.ets <- ets(train))
+checkresiduals(fit.ets)
+a1 <- fit.arima %>% forecast(h = 4 * (2013 - 2007) + 1) %>% accuracy(qcement)
+a2 <- fit.ets %>% forecast(h = 4 * (2013 - 2007) + 1) %>% accuracy(qcement)
+a1[, c("RMSE", "MAE", "MAPE", "MASE")]
+a2[, c("RMSE", "MAE", "MAPE", "MASE")]
+cement %>% ets() %>% forecast(h = 12) %>% autoplot()
+```
+
+#### Python
+
+```{python cement-py}
+qcement = fpp.load("qcement")
+cement = fpp.window(qcement, start=1988)
+train = fpp.window(cement, end=(2007, 4))
+test = fpp.window(qcement, start=2008).iloc[:25]
+fit_arima = c8.auto_arima(train); c8.describe(fit_arima)
+ax_ = c8.check(fit_arima)
+fc_ets = c8.ets_forecast(train, h=25)
+print("ETS model:", fc_ets.method)
+ax_ = fpp.checkresiduals(fc_ets.residuals, df=0, m=4, title=f"Residuals from {fc_ets.method}")
+cols = ["RMSE", "MAE", "MAPE", "MASE"]
+print(pd.DataFrame({"ARIMA": fpp.accuracy(c8.as_forecast(fit_arima, 25), test).loc["Test set", cols],
+                    "ETS": fpp.accuracy(fc_ets, test).loc["Test set", cols]}).T.round(4))
+fc_c = c8.ets_forecast(cement, h=12)
+ax_ = fpp.plot_forecast(fc_c, title=f"Forecasts from {fc_c.method}"); plt.show()
+```
+
+# Model testing — every model used in this chapter
+
+Every model fitted in the chapter is re-fitted on a **training set** and evaluated on held-out data,
+in both languages. Fixed-order models use exactly the book's orders; "auto" rows let each language
+choose. Benchmarks (naïve / seasonal naïve) are included for reference.
+
+| Data | Train / test | Models |
+|---|---|---|
+| `goog` | days 1–200 / 201–240 | random walk (ARIMA(0,1,0)), random walk with drift |
+| `uschange` Consumption | to 2014 Q3 / last 8 quarters | ARIMA(3,0,0), ARIMA(1,0,3), auto (non-seasonal, exhaustive) |
+| `eeadj` | to 2010-03 / last 24 months | ARIMA(3,1,1), ARIMA(3,1,0) |
+| `euretail` | to 2009 Q4 / last 8 quarters | ARIMA(0,1,1)(0,1,1)$_4$, ARIMA(0,1,3)(0,1,1)$_4$, auto |
+| `h02` | to 2006-06 / last 24 months | ARIMA(3,0,1)(0,1,2)$_{12}$, auto (lambda = 0), ETS |
+| `ausair` | 1990–2011 / 2012–2016 | auto ARIMA, ETS |
+| `qcement` | 1988 Q1–2007 Q4 / next 25 quarters | auto ARIMA, ETS |
+| `oil` | 1965–2008 / 2009–2013 | ARIMA(0,1,1), ETS(A,N,N) |
+
+### Test-set accuracy {.tabset .tabset-pills}
+
+#### R
+
+```{r model-testing}
+acc <- function(fc, x) accuracy(fc, x)["Test set", c("RMSE", "MAE", "MAPE", "MASE")]
+res <- list()
+# goog: random walk with and without drift
+g_tr <- window(goog, end = 200); g_te <- window(goog, start = 201, end = 240)
+res[["goog: ARIMA(0,1,0)"]]            <- acc(forecast(Arima(g_tr, order = c(0, 1, 0)), h = 40), g_te)
+res[["goog: ARIMA(0,1,0) with drift"]] <- acc(forecast(Arima(g_tr, order = c(0, 1, 0), include.drift = TRUE), h = 40), g_te)
+# uschange consumption
+u <- uschange[, "Consumption"]; u_tr <- window(u, end = c(2014, 3)); u_te <- window(u, start = c(2014, 4))
+res[["uschange: ARIMA(3,0,0)"]] <- acc(forecast(Arima(u_tr, order = c(3, 0, 0)), h = 8), u_te)
+res[["uschange: ARIMA(1,0,3)"]] <- acc(forecast(Arima(u_tr, order = c(1, 0, 3)), h = 8), u_te)
+res[["uschange: auto (exhaustive)"]] <- acc(forecast(auto.arima(u_tr, seasonal = FALSE, stepwise = FALSE,
+                                                     approximation = FALSE), h = 8), u_te)
+res[["uschange: mean (bench)"]] <- acc(meanf(u_tr, h = 8), u_te)
+# eeadj
+e_tr <- window(eeadj, end = c(2010, 3)); e_te <- window(eeadj, start = c(2010, 4))
+res[["eeadj: ARIMA(3,1,1)"]] <- acc(forecast(Arima(e_tr, order = c(3, 1, 1)), h = 24), e_te)
+res[["eeadj: ARIMA(3,1,0)"]] <- acc(forecast(Arima(e_tr, order = c(3, 1, 0)), h = 24), e_te)
+res[["eeadj: naive (bench)"]] <- acc(naive(e_tr, h = 24), e_te)
+# euretail
+r_tr <- window(euretail, end = c(2009, 4)); r_te <- window(euretail, start = 2010)
+res[["euretail: ARIMA(0,1,1)(0,1,1)"]] <- acc(forecast(Arima(r_tr, order = c(0,1,1), seasonal = c(0,1,1)), h = 8), r_te)
+res[["euretail: ARIMA(0,1,3)(0,1,1)"]] <- acc(forecast(Arima(r_tr, order = c(0,1,3), seasonal = c(0,1,1)), h = 8), r_te)
+res[["euretail: auto"]] <- acc(forecast(auto.arima(r_tr), h = 8), r_te)
+res[["euretail: snaive (bench)"]] <- acc(snaive(r_tr, h = 8), r_te)
+# h02
+h_tr <- window(h02, end = c(2006, 6)); h_te <- window(h02, start = c(2006, 7))
+res[["h02: ARIMA(3,0,1)(0,1,2) log"]] <- acc(forecast(Arima(h_tr, order = c(3,0,1), seasonal = c(0,1,2), lambda = 0), h = 24), h_te)
+res[["h02: auto (lambda=0)"]] <- acc(forecast(auto.arima(h_tr, lambda = 0), h = 24), h_te)
+res[["h02: ETS"]] <- acc(forecast(ets(h_tr), h = 24), h_te)
+res[["h02: snaive (bench)"]] <- acc(snaive(h_tr, h = 24), h_te)
+# ausair
+a_tr <- window(ausair, start = 1990, end = 2011); a_te <- window(ausair, start = 2012)
+res[["ausair: auto ARIMA"]] <- acc(forecast(auto.arima(a_tr), h = 5), a_te)
+res[["ausair: ETS"]] <- acc(forecast(ets(a_tr), h = 5), a_te)
+# qcement
+c_te <- window(qcement, start = 2008)
+res[["qcement: auto ARIMA"]] <- acc(forecast(auto.arima(train), h = 25), c_te)
+res[["qcement: ETS"]] <- acc(forecast(ets(train), h = 25), c_te)
+# oil: ETS(A,N,N) vs ARIMA(0,1,1)
+o_tr <- window(oil, start = 1965, end = 2008); o_te <- window(oil, start = 2009)
+res[["oil: ARIMA(0,1,1)"]] <- acc(forecast(Arima(o_tr, order = c(0, 1, 1)), h = 5), o_te)
+res[["oil: ETS(A,N,N)"]] <- acc(forecast(ets(o_tr, model = "ANN"), h = 5), o_te)
+results_r <- do.call(rbind, res)
+round(results_r, 3)
+```
+
+#### Python
+
+```{python model-testing-py}
+def acc(fc, x):
+    return fpp.accuracy(fc, x).loc["Test set", ["RMSE", "MAE", "MAPE", "MASE"]]
+res = {}
+g_tr = goog.iloc[:200]; g_tr.attrs = dict(goog.attrs); g_te = goog.iloc[200:240]
+res["goog: ARIMA(0,1,0)"] = acc(c8.as_forecast(c8.arima(g_tr, (0, 1, 0)), 40), g_te)
+res["goog: ARIMA(0,1,0) with drift"] = acc(c8.as_forecast(c8.arima(g_tr, (0, 1, 0), include_drift=True), 40), g_te)
+u_tr = fpp.window(cons, end=(2014, 3)); u_te = fpp.window(cons, start=(2014, 4))
+res["uschange: ARIMA(3,0,0)"] = acc(c8.as_forecast(c8.arima(u_tr, (3, 0, 0)), 8), u_te)
+res["uschange: ARIMA(1,0,3)"] = acc(c8.as_forecast(c8.arima(u_tr, (1, 0, 3)), 8), u_te)
+res["uschange: auto (exhaustive)"] = acc(c8.as_forecast(c8.auto_arima(u_tr, seasonal=False, stepwise=False,
+                                                                     approximation=False), 8), u_te)
+res["uschange: mean (bench)"] = acc(fpp.meanf(u_tr, h=8), u_te)
+e_tr = fpp.window(eeadj, end=(2010, 3)); e_te = fpp.window(eeadj, start=(2010, 4))
+res["eeadj: ARIMA(3,1,1)"] = acc(c8.as_forecast(c8.arima(e_tr, (3, 1, 1)), 24), e_te)
+res["eeadj: ARIMA(3,1,0)"] = acc(c8.as_forecast(c8.arima(e_tr, (3, 1, 0)), 24), e_te)
+res["eeadj: naive (bench)"] = acc(fpp.naive(e_tr, h=24), e_te)
+r_tr = fpp.window(euretail, end=(2009, 4)); r_te = fpp.window(euretail, start=2010)
+res["euretail: ARIMA(0,1,1)(0,1,1)"] = acc(c8.as_forecast(c8.arima(r_tr, (0, 1, 1), (0, 1, 1)), 8), r_te)
+res["euretail: ARIMA(0,1,3)(0,1,1)"] = acc(c8.as_forecast(c8.arima(r_tr, (0, 1, 3), (0, 1, 1)), 8), r_te)
+res["euretail: auto"] = acc(c8.as_forecast(c8.auto_arima(r_tr), 8), r_te)
+res["euretail: snaive (bench)"] = acc(fpp.snaive(r_tr, h=8), r_te)
+h_tr = fpp.window(h02, end=(2006, 6)); h_te = fpp.window(h02, start=(2006, 7))
+res["h02: ARIMA(3,0,1)(0,1,2) log"] = acc(c8.as_forecast(c8.arima(h_tr, (3, 0, 1), (0, 1, 2), lambda_=0), 24), h_te)
+res["h02: auto (lambda=0)"] = acc(c8.as_forecast(c8.auto_arima(h_tr, lambda_=0), 24), h_te)
+res["h02: ETS"] = acc(c8.ets_forecast(h_tr, 24), h_te)
+res["h02: snaive (bench)"] = acc(fpp.snaive(h_tr, h=24), h_te)
+a_tr = fpp.window(fpp.load("ausair"), start=1990, end=2011); a_te = fpp.window(fpp.load("ausair"), start=2012)
+res["ausair: auto ARIMA"] = acc(c8.as_forecast(c8.auto_arima(a_tr), 5), a_te)
+res["ausair: ETS"] = acc(c8.ets_forecast(a_tr, 5), a_te)
+c_te = fpp.window(qcement, start=2008)
+res["qcement: auto ARIMA"] = acc(c8.as_forecast(fit_arima, 25), c_te)
+res["qcement: ETS"] = acc(c8.ets_forecast(train, 25), c_te)
+oil = fpp.load("oil"); o_tr = fpp.window(oil, start=1965, end=2008); o_te = fpp.window(oil, start=2009)
+res["oil: ARIMA(0,1,1)"] = acc(c8.as_forecast(c8.arima(o_tr, (0, 1, 1)), 5), o_te)
+res["oil: ETS(A,N,N)"] = acc(c8.ets_forecast(o_tr, 5, model="ANN"), o_te)
+results_py = pd.DataFrame(res).T
+results_py.round(3)
+```
+
+### What the test shows
+
+* **Fixed-order models agree between R and Python** (same orders, same exact-likelihood estimates,
+  so the test-set errors match to about 3 decimals). This includes the seasonal models with a
+  log transformation (h02) and the drift model (goog). The small `eeadj` differences come from the
+  data, not the model: Python's STL seasonal adjustment differs from R's `stl()` by about 0.03.
+* **Automatic selection can differ**: `statsforecast`'s stepwise search does not always land on the
+  same model as `forecast::auto.arima()` (e.g. `euretail`, `qcement`, `uschange` with seasonal terms).
+  Setting `stepwise = FALSE, approximation = FALSE` usually brings them together. Always print the
+  chosen model in both languages.
+* For **euretail** and **h02** the carefully identified seasonal ARIMA models do at least as well as
+  `auto.arima()` and clearly beat the seasonal naïve benchmark; for **h02** the manual model wins,
+  as in the book's Table 8.2.
+* For **goog** neither random walk can be beaten easily — stock prices are close to a random walk.
+* **ARIMA vs ETS** has no universal winner: ETS wins on `ausair` and `oil` is a tie by construction
+  (ETS(A,N,N) ≡ ARIMA(0,1,1)); on `qcement` the two are close. Choose with a test set or tsCV,
+  never with AICc across model classes.
+
+# Key takeaways
+
+* Make the data **stationary** first: transform for variance, difference for level/trend/seasonality
+  (seasonal difference first). Use KPSS / `ndiffs()` / `nsdiffs()`.
+* ARIMA(p,d,q): **d** chosen by tests; **p, q** by ACF/PACF and **AICc** (only among models with the
+  same differencing).
+* The **constant and d** determine the long-run forecast shape and how fast intervals grow.
+* `auto.arima()` is a strong default; an exhaustive search or a careful manual model can do better.
+* Always **check residuals** (ACF + Ljung-Box) — but use the best model you can find even if it fails.
+* ARIMA vs ETS: compare on a **test set** or with **tsCV**.
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts: Melbourne, Australia. <https://otexts.com/fpp2/>*

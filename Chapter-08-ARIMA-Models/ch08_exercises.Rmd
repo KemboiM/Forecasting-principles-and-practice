@@ -1,0 +1,1197 @@
+---
+title: "Chapter 8 — Exercises"
+subtitle: "Section 8.11 · Forecasting: Principles and Practice (2nd ed.) · solutions in R and Python"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+library(urca)
+retail_file <- Sys.getenv("FPP_RETAIL_FILE", file.path(proj_root, "data", "external", "retail.xlsx"))
+if (!file.exists(retail_file)) {
+  dir.create(dirname(retail_file), showWarnings = FALSE, recursive = TRUE)
+  try(download.file("https://otexts.com/fpp2/extrafiles/retail.xlsx", retail_file,
+                    mode = "wb", quiet = TRUE), silent = TRUE)
+}
+has_retail <- file.exists(retail_file)
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import fpp
+import fpp_ch08 as c8
+from statsforecast.models import AutoETS
+plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+retail_file = os.environ.get("FPP_RETAIL_FILE", os.path.join(str(fpp.data_dir()), "external", "retail.xlsx"))
+if not os.path.exists(retail_file):
+    try:
+        import urllib.request
+        os.makedirs(os.path.dirname(retail_file), exist_ok=True)
+        urllib.request.urlretrieve("https://otexts.com/fpp2/extrafiles/retail.xlsx", retail_file)
+    except Exception:
+        pass
+has_retail = os.path.exists(retail_file)
+```
+
+> **Acknowledgement.** Exercises from Section 8.11 of *Forecasting: Principles and Practice*
+> (2nd ed.) by **Rob J Hyndman and George Athanasopoulos** (<https://otexts.com/fpp2/>).
+> The questions are paraphrased; the answers are my own.
+
+# Exercise 1 — ACFs of white noise of different lengths
+
+*Figure 8.31 shows ACFs of 36, 360 and 1,000 random numbers. (a) Explain the differences. Do they all
+indicate white noise? (b) Why are the critical values at different distances from zero, and why do
+the autocorrelations differ when all are white noise?*
+
+### Simulate and plot {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1}
+set.seed(1)
+gridExtra::grid.arrange(ggAcf(rnorm(36)) + ggtitle("n = 36") + ylim(-1, 1),
+                        ggAcf(rnorm(360)) + ggtitle("n = 360") + ylim(-1, 1),
+                        ggAcf(rnorm(1000)) + ggtitle("n = 1000") + ylim(-1, 1), ncol = 3)
+c(n36 = 1.96 / sqrt(36), n360 = 1.96 / sqrt(360), n1000 = 1.96 / sqrt(1000))
+```
+
+#### Python
+
+```{python ex1-py}
+np.random.seed(1)
+fig, ax = plt.subplots(1, 3, figsize=(10, 3.3))
+for a, n in zip(ax, [36, 360, 1000]):
+    ax_ = fpp.acf_plot(np.random.normal(size=n), ax=a, title=f"n = {n}", lag_max=20)
+    a.set_ylim(-1, 1)
+plt.tight_layout(); plt.show()
+{f"n{n}": 1.96 / np.sqrt(n) for n in (36, 360, 1000)}
+```
+
+**(a)** All three are consistent with white noise: (almost) all spikes are inside the blue bounds.
+The longer the series, the smaller the spikes. **(b)** The critical values are $\pm 1.96/\sqrt{T}$, so
+they shrink as $T$ grows (0.33, 0.10, 0.06). Each sample autocorrelation is an *estimate* of zero with
+standard error about $1/\sqrt{T}$; different random draws give different estimates, and short series
+give noisier estimates.
+
+# Exercise 2 — IBM closing prices
+
+*Plot `ibmclose` with its ACF and PACF. Explain how each shows non-stationarity and the need to difference.*
+
+### Time plot, ACF, PACF — before and after differencing {.tabset .tabset-pills}
+
+#### R
+
+```{r ex2}
+ggtsdisplay(ibmclose, main = "IBM daily closing price")
+ggtsdisplay(diff(ibmclose), main = "Differenced IBM closing price")
+c(ndiffs = ndiffs(ibmclose))
+```
+
+#### Python
+
+```{python ex2-py}
+ibm = fpp.load("ibmclose")
+ax_ = c8.tsdisplay(ibm, title="IBM daily closing price"); plt.show()
+ax_ = c8.tsdisplay(c8.diff(ibm), title="Differenced IBM closing price"); plt.show()
+{"ndiffs": c8.ndiffs(ibm)}
+```
+
+The time plot wanders with long up and down movements (changing level). The ACF decays very slowly
+from $r_1 \approx 1$ — the signature of a non-stationary series. The PACF has one huge spike at lag 1
+(close to 1), i.e. $y_t \approx y_{t-1}$: a random walk. After one difference the series looks like
+white noise, and `ndiffs()` agrees: one difference.
+
+# Exercise 3 — Box-Cox and differencing to stationarity
+
+*For `usnetelec`, `usgdp`, `mcopper`, `enplanements`, `visitors` find a suitable Box-Cox transformation
+and order of differencing.*
+
+### Lambda, seasonal and first differences {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3}
+sets <- c("usnetelec", "usgdp", "mcopper", "enplanements", "visitors")
+res <- t(sapply(sets, function(nm) {
+  x <- get(nm); lam <- BoxCox.lambda(x); z <- BoxCox(x, lam)
+  D <- if (frequency(x) > 1) nsdiffs(z) else 0
+  if (D > 0) z <- diff(z, lag = frequency(x))
+  c(lambda = round(lam, 3), D = D, d = ndiffs(z))
+}))
+res
+```
+
+#### Python
+
+```{python ex3-py}
+rows = {}
+for nm in ["usnetelec", "usgdp", "mcopper", "enplanements", "visitors"]:
+    x = fpp.load(nm); lam = fpp.box_cox_lambda(x); z = fpp.box_cox(x, lam)
+    m = int(fpp.frequency(x)); D = c8.nsdiffs(z) if m > 1 else 0
+    if D > 0:
+        z = c8.diff(z, m)
+    rows[nm] = {"lambda": round(lam, 3), "D": D, "d": c8.ndiffs(z)}
+pd.DataFrame(rows).T
+```
+
+### Look at the stationary series {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3-plots, fig.height=7}
+p <- lapply(sets, function(nm) {
+  x <- get(nm); z <- BoxCox(x, BoxCox.lambda(x))
+  if (frequency(x) > 1) z <- diff(z, lag = frequency(x))
+  autoplot(diff(z)) + ggtitle(nm) + ylab("")
+})
+gridExtra::grid.arrange(grobs = p, ncol = 2)
+```
+
+#### Python
+
+```{python ex3-plots-py, fig.height=7}
+fig, axes = plt.subplots(3, 2, figsize=(10, 7))
+for ax, nm in zip(axes.ravel(), ["usnetelec", "usgdp", "mcopper", "enplanements", "visitors"]):
+    x = fpp.load(nm); z = fpp.box_cox(x, fpp.box_cox_lambda(x)); m = int(fpp.frequency(x))
+    if m > 1:
+        z = c8.diff(z, m)
+    z = c8.diff(z)
+    ax_ = ax.plot(fpp.ts_time(z), z.to_numpy(), lw=0.8), ax.set_title(nm)
+axes.ravel()[-1].axis("off"); plt.tight_layout(); plt.show()
+```
+
+* **usnetelec** (annual): λ ≈ 0.52 (variance roughly stable anyway); the KPSS-based `ndiffs()` asks for
+  **two** differences (the growth rate itself drifts downwards), although one difference already removes most
+  of the trend.
+* **usgdp** (quarterly, no seasonality left): λ ≈ 0.37, one first difference.
+* **mcopper** (monthly): λ ≈ 0.19, one first difference; no seasonal difference.
+* **enplanements** (monthly, strongly seasonal): λ ≈ −0.23 (close to a log), one seasonal **and** one first difference.
+* **visitors** (monthly, seasonal): λ ≈ 0.28, one seasonal and one first difference.
+
+# Exercise 4 — Enplanements in backshift notation
+
+With $w_t$ the Box-Cox transformed series (λ ≈ −0.23), the differences chosen were one seasonal (lag 12)
+and one first difference:
+$$y'_t = (1-B)(1-B^{12})\,w_t = w_t - w_{t-1} - w_{t-12} + w_{t-13}.$$
+
+### Check {.tabset .tabset-pills}
+
+#### R
+
+```{r ex4}
+w <- BoxCox(enplanements, BoxCox.lambda(enplanements))
+manual <- w - stats::lag(w, -1) - stats::lag(w, -12) + stats::lag(w, -13)
+all.equal(as.numeric(manual), as.numeric(diff(diff(w, 12))))
+```
+
+#### Python
+
+```{python ex4-py}
+enp = fpp.load("enplanements"); w = fpp.box_cox(enp, fpp.box_cox_lambda(enp)).to_numpy()
+np.allclose(w[13:] - w[12:-1] - w[1:-12] + w[:-13], np.diff(w[12:] - w[:-12]))
+```
+
+# Exercise 5 — Differencing the retail series
+
+*For your retail series (Exercise 3 of Section 2.10), find the order of differencing (after transforming
+if necessary) to obtain stationary data.* (I use series `A3349873A`, as in the book's example.
+The code downloads `retail.xlsx` from the book's website into `data/external/` the first time it runs.)
+
+### Transform and difference {.tabset .tabset-pills}
+
+#### R
+
+```{r ex5, eval=has_retail}
+retaildata <- readxl::read_excel(retail_file, skip = 1)
+myts <- ts(retaildata[["A3349873A"]], frequency = 12, start = c(1982, 4))
+lam_r <- BoxCox.lambda(myts)
+z <- BoxCox(myts, lam_r)
+c(lambda = lam_r, nsdiffs = nsdiffs(z), ndiffs_after_seasonal = ndiffs(diff(z, 12)))
+ggtsdisplay(diff(diff(z, 12)), main = "Retail: seasonal + first difference of Box-Cox series")
+```
+
+#### Python
+
+```{python ex5-py}
+if has_retail:
+    retaildata = pd.read_excel(retail_file, skiprows=1)
+    myts = fpp.make_ts(retaildata["A3349873A"].to_numpy(dtype=float), start=(1982, 4), frequency=12,
+                       name="retail")
+    lam_r = fpp.box_cox_lambda(myts)
+    z = fpp.box_cox(myts, lam_r)
+    print({"lambda": lam_r, "nsdiffs": c8.nsdiffs(z), "ndiffs_after_seasonal": c8.ndiffs(c8.diff(z, 12))})
+    ax_ = c8.tsdisplay(c8.diff(c8.diff(z, 12)), title="Retail: seasonal + first difference"); plt.show()
+else:
+    print("retail.xlsx not available - download https://otexts.com/fpp2/extrafiles/retail.xlsx to data/external/")
+```
+
+Retail turnover has a trend, strong seasonality and variance that grows with the level, so a Box-Cox
+(near-log) transformation, one seasonal difference and (usually) one first difference are needed.
+
+# Exercise 6 — Simulating ARIMA models
+
+### (a)–(b) AR(1) with different $\phi_1$ {.tabset .tabset-pills}
+
+As $\phi_1$ goes from 0 to 1 the series becomes smoother and wanders further from 0 (at $\phi_1 = 1$ it is a
+random walk); negative $\phi_1$ makes it zig-zag.
+
+#### R
+
+```{r ex6ab, fig.height=6}
+sim_ar1 <- function(phi, n = 100, seed = 1) {
+  set.seed(seed); y <- ts(numeric(n)); e <- rnorm(n)
+  for (i in 2:n) y[i] <- phi * y[i - 1] + e[i]
+  y
+}
+phis <- c(-0.9, 0, 0.6, 0.95, 1)
+do.call(cbind, setNames(lapply(phis, sim_ar1), paste0("phi=", phis))) %>%
+  autoplot(facets = TRUE) + ggtitle("AR(1) with different phi_1 (same errors)") + ylab("")
+```
+
+#### Python
+
+```{python ex6ab-py, fig.height=6}
+def sim_ar1(phi, n=100, seed=1):
+    rng = np.random.default_rng(seed); e = rng.normal(size=n); y = np.zeros(n)
+    for i in range(1, n):
+        y[i] = phi * y[i - 1] + e[i]
+    return y
+phis = [-0.9, 0, 0.6, 0.95, 1]
+fig, axes = plt.subplots(len(phis), 1, figsize=(8, 7), sharex=True)
+for ax, phi in zip(axes, phis):
+    ax_ = ax.plot(sim_ar1(phi)), ax.set_ylabel(f"phi={phi}")
+axes[0].set_title("AR(1) with different phi_1 (same errors)"); plt.tight_layout(); plt.show()
+```
+
+### (c)–(d) MA(1) with different $\theta_1$ {.tabset .tabset-pills}
+
+Larger $|\theta_1|$ gives a little more short-term correlation (positive $\theta_1$ smoother, negative
+more jagged), but an MA(1) always looks fairly noisy because it only "remembers" one period.
+
+#### R
+
+```{r ex6cd, fig.height=5}
+sim_ma1 <- function(theta, n = 100, seed = 1) {
+  set.seed(seed); y <- ts(numeric(n)); e <- rnorm(n)
+  for (i in 2:n) y[i] <- e[i] + theta * e[i - 1]
+  y
+}
+thetas <- c(-0.9, 0, 0.6, 0.9)
+do.call(cbind, setNames(lapply(thetas, sim_ma1), paste0("theta=", thetas))) %>%
+  autoplot(facets = TRUE) + ggtitle("MA(1) with different theta_1") + ylab("")
+```
+
+#### Python
+
+```{python ex6cd-py, fig.height=5}
+def sim_ma1(theta, n=100, seed=1):
+    rng = np.random.default_rng(seed); e = rng.normal(size=n); y = np.zeros(n)
+    for i in range(1, n):
+        y[i] = e[i] + theta * e[i - 1]
+    return y
+thetas = [-0.9, 0, 0.6, 0.9]
+fig, axes = plt.subplots(len(thetas), 1, figsize=(8, 6), sharex=True)
+for ax, th in zip(axes, thetas):
+    ax_ = ax.plot(sim_ma1(th)), ax.set_ylabel(f"theta={th}")
+axes[0].set_title("MA(1) with different theta_1"); plt.tight_layout(); plt.show()
+```
+
+### (e)–(g) ARMA(1,1) vs non-stationary AR(2) {.tabset .tabset-pills}
+
+ARMA(1,1) with $\phi_1 = 0.6, \theta_1 = 0.6$ is stationary: it fluctuates around zero. The AR(2) with
+$\phi_1 = -0.8, \phi_2 = 0.3$ violates $\phi_2 - \phi_1 < 1$ ($0.3 + 0.8 = 1.1$), so it is **non-stationary**:
+it oscillates with an amplitude that explodes over time.
+
+#### R
+
+```{r ex6eg}
+set.seed(1); n <- 100; e <- rnorm(n)
+arma11 <- ts(numeric(n)); ar2 <- ts(numeric(n))
+for (i in 2:n) arma11[i] <- 0.6 * arma11[i - 1] + e[i] + 0.6 * e[i - 1]
+for (i in 3:n) ar2[i] <- -0.8 * ar2[i - 1] + 0.3 * ar2[i - 2] + e[i]
+gridExtra::grid.arrange(autoplot(arma11) + ggtitle("ARMA(1,1): phi=0.6, theta=0.6"),
+                        autoplot(ar2) + ggtitle("AR(2): phi1=-0.8, phi2=0.3 (non-stationary)"), ncol = 1)
+```
+
+#### Python
+
+```{python ex6eg-py}
+rng = np.random.default_rng(1); n = 100; e = rng.normal(size=n)
+arma11 = np.zeros(n); ar2 = np.zeros(n)
+for i in range(1, n):
+    arma11[i] = 0.6 * arma11[i - 1] + e[i] + 0.6 * e[i - 1]
+for i in range(2, n):
+    ar2[i] = -0.8 * ar2[i - 1] + 0.3 * ar2[i - 2] + e[i]
+fig, ax = plt.subplots(2, 1, figsize=(8, 5))
+ax_ = ax[0].plot(arma11), ax[0].set_title("ARMA(1,1): phi=0.6, theta=0.6")
+ax_ = ax[1].plot(ar2), ax[1].set_title("AR(2): phi1=-0.8, phi2=0.3 (non-stationary)")
+plt.tight_layout(); plt.show()
+```
+
+# Exercise 7 — Women murdered in the US (`wmurders`)
+
+### (a) Identify a model from graphs {.tabset .tabset-pills}
+
+No transformation is needed (variance is stable). The series rises then falls — two differences are
+required (`ndiffs` = 2; the once-differenced series still drifts). In the twice-differenced data the
+ACF has a significant spike at lag 1 (and borderline at 2) while the PACF decays → **ARIMA(0,2,2)**.
+
+#### R
+
+```{r ex7a}
+autoplot(wmurders) + ylab("per 100,000") + ggtitle("Women murdered in the US")
+c(ndiffs = ndiffs(wmurders))
+ggtsdisplay(diff(wmurders, differences = 2), main = "Twice-differenced wmurders")
+```
+
+#### Python
+
+```{python ex7a-py}
+wm = fpp.load("wmurders")
+ax_ = fpp.autoplot(wm, ylab="per 100,000", title="Women murdered in the US"); plt.show()
+print({"ndiffs": c8.ndiffs(wm)})
+ax_ = c8.tsdisplay(c8.diff(c8.diff(wm)), title="Twice-differenced wmurders"); plt.show()
+```
+
+**(b)** No constant: with $d = 2$ a constant would produce a quadratic trend in the forecasts, which is
+not plausible (and `Arima()` does not allow it).
+
+**(c)** $(1-B)^2 y_t = (1 + \theta_1 B + \theta_2 B^2)\varepsilon_t$.
+
+### (d) Fit and check residuals {.tabset .tabset-pills}
+
+Residuals look like white noise (Ljung-Box p ≈ 0.16) — the model is satisfactory.
+
+#### R
+
+```{r ex7d}
+(fit_wm <- Arima(wmurders, order = c(0, 2, 2)))
+checkresiduals(fit_wm)
+```
+
+#### Python
+
+```{python ex7d-py}
+fit_wm = c8.arima(wm, (0, 2, 2)); c8.describe(fit_wm)
+ax_ = c8.check(fit_wm)
+```
+
+### (e) Forecast three steps ahead — and by hand {.tabset .tabset-pills}
+
+Expanding: $y_t = 2y_{t-1} - y_{t-2} + \varepsilon_t + \theta_1\varepsilon_{t-1} + \theta_2\varepsilon_{t-2}$, so
+$\hat y_{T+1} = 2y_T - y_{T-1} + \theta_1 e_T + \theta_2 e_{T-1}$,
+$\hat y_{T+2} = 2\hat y_{T+1} - y_T + \theta_2 e_T$, $\hat y_{T+3} = 2\hat y_{T+2} - \hat y_{T+1}$.
+
+#### R
+
+```{r ex7e}
+th <- coef(fit_wm); y <- as.numeric(wmurders); e <- as.numeric(residuals(fit_wm)); n <- length(y)
+f1 <- 2 * y[n] - y[n - 1] + th[1] * e[n] + th[2] * e[n - 1]
+f2 <- 2 * f1 - y[n] + th[2] * e[n]
+f3 <- 2 * f2 - f1
+rbind(by_hand = c(f1, f2, f3), forecast = forecast(fit_wm, h = 3)$mean)
+```
+
+#### Python
+
+```{python ex7e-py}
+th = c8.coefs(fit_wm); y = wm.to_numpy(); e = c8.residuals(fit_wm).to_numpy()
+f1 = 2 * y[-1] - y[-2] + th["ma1"] * e[-1] + th["ma2"] * e[-2]
+f2 = 2 * f1 - y[-1] + th["ma2"] * e[-1]
+f3 = 2 * f2 - f1
+pd.DataFrame({"by_hand": [f1, f2, f3], "forecast": c8.as_forecast(fit_wm, 3).mean.to_numpy()}).T
+```
+
+### (f) Plot with prediction intervals {.tabset .tabset-pills}
+
+#### R
+
+```{r ex7f}
+autoplot(forecast(fit_wm, h = 3))
+```
+
+#### Python
+
+```{python ex7f-py}
+ax_ = fpp.plot_forecast(c8.as_forecast(fit_wm, 3)); plt.show()
+```
+
+### (g) Compare with auto.arima() {.tabset .tabset-pills}
+
+`auto.arima()` picks **ARIMA(1,2,1)**, with a slightly lower AICc (−6.39 vs −5.57). The two models give
+almost the same forecasts; I keep ARIMA(0,2,2) because it was identified from the ACF and its residuals
+are white noise, but either is defensible — the AICc difference is small.
+
+#### R
+
+```{r ex7g}
+(fit_auto <- auto.arima(wmurders))
+rbind(ARIMA022 = forecast(fit_wm, h = 3)$mean, auto = forecast(fit_auto, h = 3)$mean)
+```
+
+#### Python
+
+```{python ex7g-py}
+fit_auto = c8.auto_arima(wm); c8.describe(fit_auto)
+pd.DataFrame({"ARIMA022": c8.as_forecast(fit_wm, 3).mean.to_numpy(),
+              "auto": c8.as_forecast(fit_auto, 3).mean.to_numpy()}).T
+```
+
+# Exercise 8 — International visitors to Australia (`austa`)
+
+### (a) auto.arima, residuals, forecasts {.tabset .tabset-pills}
+
+`auto.arima()` selects **ARIMA(0,1,1) with drift**; the residuals look like white noise.
+
+#### R
+
+```{r ex8a}
+(fit_a <- auto.arima(austa))
+checkresiduals(fit_a)
+autoplot(forecast(fit_a, h = 10))
+```
+
+#### Python
+
+```{python ex8a-py}
+austa = fpp.load("austa")
+fit_a = c8.auto_arima(austa); c8.describe(fit_a)
+ax_ = c8.check(fit_a)
+ax_ = fpp.plot_forecast(c8.as_forecast(fit_a, 10)); plt.show()
+```
+
+### (b)–(e) Other models {.tabset .tabset-pills}
+
+* (b) ARIMA(0,1,1) **without drift**: flat forecasts (no trend); removing the MA term (a random walk) gives
+  flat forecasts at the last value — both ignore the clear upward trend.
+* (c) ARIMA(2,1,3) **with drift**: trending forecasts similar to (a) with a little curvature; removing the
+  constant gives forecasts that flatten (and the model is close to non-invertible / unstable).
+* (d) ARIMA(0,0,1) **with a constant**: forecasts revert to the mean within two steps — a stationary
+  model is badly wrong here; removing the MA term gives the mean forecast.
+* (e) ARIMA(0,2,1) **no constant**: a linear trend from two differences — similar to (a), with
+  intervals that widen faster.
+
+#### R
+
+```{r ex8b, fig.height=8}
+fits <- list(
+  "(b) ARIMA(0,1,1)"            = Arima(austa, order = c(0, 1, 1)),
+  "(b) ARIMA(0,1,0)"            = Arima(austa, order = c(0, 1, 0)),
+  "(c) ARIMA(2,1,3) + drift"    = Arima(austa, order = c(2, 1, 3), include.drift = TRUE),
+  "(c) ARIMA(2,1,3) no constant"= Arima(austa, order = c(2, 1, 3), include.constant = FALSE, method = "ML"),
+  "(d) ARIMA(0,0,1) + constant" = Arima(austa, order = c(0, 0, 1)),
+  "(d) ARIMA(0,0,0) + constant" = Arima(austa, order = c(0, 0, 0)),
+  "(e) ARIMA(0,2,1)"            = Arima(austa, order = c(0, 2, 1)))
+p <- lapply(names(fits), function(nm) autoplot(forecast(fits[[nm]], h = 10)) + ggtitle(nm) +
+              xlab("") + ylab("") + theme(plot.title = element_text(size = 9)))
+gridExtra::grid.arrange(grobs = p, ncol = 2)
+```
+
+#### Python
+
+```{python ex8b-py, fig.height=8}
+fits = {
+    "(b) ARIMA(0,1,1)": c8.arima(austa, (0, 1, 1)),
+    "(b) ARIMA(0,1,0)": c8.arima(austa, (0, 1, 0)),
+    "(c) ARIMA(2,1,3) + drift": c8.arima(austa, (2, 1, 3), include_drift=True),
+    "(c) ARIMA(2,1,3) no constant": c8.arima(austa, (2, 1, 3), include_constant=False),
+    "(d) ARIMA(0,0,1) + constant": c8.arima(austa, (0, 0, 1)),
+    "(d) ARIMA(0,0,0) + constant": c8.arima(austa, (0, 0, 0)),
+    "(e) ARIMA(0,2,1)": c8.arima(austa, (0, 2, 1)),
+}
+fig, axes = plt.subplots(4, 2, figsize=(10, 9))
+for ax, (nm, f) in zip(axes.ravel(), fits.items()):
+    ax_ = fpp.plot_forecast(c8.as_forecast(f, 10), ax=ax, title=nm)
+axes.ravel()[-1].axis("off"); plt.tight_layout(); plt.show()
+```
+
+# Exercise 9 — US GDP (`usgdp`)
+
+### (a)–(b) Box-Cox and auto.arima {.tabset .tabset-pills}
+
+λ ≈ 0.37 straightens the slight curvature. `auto.arima()` on the transformed data gives
+**ARIMA(2,1,0) with drift**.
+
+#### R
+
+```{r ex9ab}
+lam_gdp <- BoxCox.lambda(usgdp)
+autoplot(BoxCox(usgdp, lam_gdp)) + ggtitle(paste("Box-Cox usgdp, lambda =", round(lam_gdp, 3)))
+(fit_gdp <- auto.arima(usgdp, lambda = lam_gdp))
+```
+
+#### Python
+
+```{python ex9ab-py}
+usgdp = fpp.load("usgdp"); lam_gdp = fpp.box_cox_lambda(usgdp)
+ax_ = fpp.autoplot(fpp.box_cox(usgdp, lam_gdp), title=f"Box-Cox usgdp, lambda = {lam_gdp:.3f}"); plt.show()
+fit_gdp = c8.auto_arima(usgdp, lambda_=lam_gdp); c8.describe(fit_gdp)
+```
+
+### (c)–(d) Other models; residual diagnostics of the best {.tabset .tabset-pills}
+
+AICc of plausible alternatives (all $d = 1$ with drift, so comparable). **ARIMA(0,1,2) with drift** has a
+slightly lower AICc (−115.7) than the automatic ARIMA(2,1,0) (−114.9) — the stepwise search missed it.
+The difference is tiny; I use ARIMA(0,1,2) with drift. Its residuals pass the Ljung-Box test.
+
+#### R
+
+```{r ex9cd}
+cands <- list(c(2,1,0), c(1,1,0), c(0,1,2), c(1,1,1), c(2,1,1), c(3,1,0))
+sapply(cands, function(o) Arima(usgdp, order = o, include.drift = TRUE, lambda = lam_gdp)$aicc) %>%
+  setNames(sapply(cands, paste, collapse = ","))
+fit_gdp2 <- Arima(usgdp, order = c(0, 1, 2), include.drift = TRUE, lambda = lam_gdp)
+checkresiduals(fit_gdp2)
+```
+
+#### Python
+
+```{python ex9cd-py}
+cands = [(2, 1, 0), (1, 1, 0), (0, 1, 2), (1, 1, 1), (2, 1, 1), (3, 1, 0)]
+print(pd.Series({",".join(map(str, o)): c8.arima(usgdp, o, include_drift=True, lambda_=lam_gdp).model_["aicc"]
+                 for o in cands}).round(2))
+best_gdp = c8.arima(usgdp, (0, 1, 2), include_drift=True, lambda_=lam_gdp)
+ax_ = c8.check(best_gdp)
+```
+
+### (e)–(f) Forecasts, and comparison with ETS (no transformation) {.tabset .tabset-pills}
+
+The ARIMA forecasts continue the upward, slightly curved trend — reasonable. `ets()` (no transformation)
+picks ETS(A,A,N); its forecasts are similar but more linear. On a test set (2002 onwards) the ARIMA on the
+transformed data is clearly more accurate (RMSE ≈ 240 vs ≈ 720).
+
+#### R
+
+```{r ex9ef}
+autoplot(forecast(fit_gdp2, h = 20))
+autoplot(forecast(ets(usgdp), h = 20))
+g_tr <- window(usgdp, end = c(2001, 4)); g_te <- window(usgdp, start = 2002)
+rbind(ARIMA = accuracy(forecast(Arima(g_tr, order = c(0, 1, 2), include.drift = TRUE, lambda = lam_gdp),
+                                h = length(g_te)), g_te)["Test set", c("RMSE", "MAPE")],
+      ETS   = accuracy(forecast(ets(g_tr), h = length(g_te)), g_te)["Test set", c("RMSE", "MAPE")])
+```
+
+#### Python
+
+```{python ex9ef-py}
+ax_ = fpp.plot_forecast(c8.as_forecast(best_gdp, 20)); plt.show()
+fe = c8.ets_forecast(usgdp, 20)
+ax_ = fpp.plot_forecast(fe, title=f"Forecasts from {fe.method}"); plt.show()
+g_tr = fpp.window(usgdp, end=(2001, 4)); g_te = fpp.window(usgdp, start=2002)
+cols = ["RMSE", "MAPE"]
+pd.DataFrame({"ARIMA": fpp.accuracy(c8.as_forecast(c8.arima(g_tr, (0, 1, 2), include_drift=True, lambda_=lam_gdp),
+                                                   len(g_te)), g_te).loc["Test set", cols],
+              "ETS": fpp.accuracy(c8.ets_forecast(g_tr, len(g_te)), g_te).loc["Test set", cols]}).T
+```
+
+# Exercise 10 — Quarterly international tourists (`austourists`)
+
+### (a)–(c) Time plot, ACF, PACF {.tabset .tabset-pills}
+
+**(a)** Upward trend, strong quarterly seasonality whose amplitude grows with the level.
+**(b)** The ACF decays slowly with peaks at lags 4, 8, 12 → trend + seasonality (non-stationary).
+**(c)** The PACF has large spikes at lags 1 and 4 (and 5) → a seasonal AR component.
+
+#### R
+
+```{r ex10abc}
+ggtsdisplay(austourists, main = "International tourists to Australia")
+```
+
+#### Python
+
+```{python ex10abc-py}
+aust = fpp.load("austourists")
+ax_ = c8.tsdisplay(aust, title="International tourists to Australia"); plt.show()
+```
+
+### (d) Seasonally differenced data {.tabset .tabset-pills}
+
+In $(1-B^4)y_t$ the PACF has a significant spike at lag 1 (decaying ACF) and at lag 4 → a non-seasonal
+AR(1) and a seasonal AR(1): **ARIMA(1,0,0)(1,1,0)$_4$**, with a constant (drift) for the trend.
+
+#### R
+
+```{r ex10d}
+ggtsdisplay(diff(austourists, lag = 4), main = "Seasonally differenced austourists")
+```
+
+#### Python
+
+```{python ex10d-py}
+ax_ = c8.tsdisplay(c8.diff(aust, 4), title="Seasonally differenced austourists"); plt.show()
+```
+
+### (e) auto.arima {.tabset .tabset-pills}
+
+`auto.arima()` gives **ARIMA(1,0,0)(1,1,0)$_4$ with drift** — the same as my choice.
+
+#### R
+
+```{r ex10e}
+(fit_t <- auto.arima(austourists))
+checkresiduals(fit_t)
+```
+
+#### Python
+
+```{python ex10e-py}
+fit_t = c8.auto_arima(aust); c8.describe(fit_t)
+fit_t_manual = c8.arima(aust, (1, 0, 0), (1, 1, 0), include_drift=True); c8.describe(fit_t_manual)
+ax_ = c8.check(fit_t_manual)
+```
+
+**(f)** With backshift operators:
+$$(1-\phi_1B)(1-\Phi_1B^4)(1-B^4)\,(y_t - \mu t) = \varepsilon_t$$
+(drift $\mu$ per quarter, so after differencing $c = 4\mu(1-\phi_1)(1-\Phi_1)$). Without backshifts,
+writing $w_t = y_t - y_{t-4}$:
+$$w_t = c + \phi_1 w_{t-1} + \Phi_1 w_{t-4} - \phi_1\Phi_1 w_{t-5} + \varepsilon_t,$$
+i.e. $y_t = c + y_{t-4} + \phi_1(y_{t-1}-y_{t-5}) + \Phi_1(y_{t-4}-y_{t-8}) - \phi_1\Phi_1(y_{t-5}-y_{t-9}) + \varepsilon_t$.
+
+# Exercise 11 — US net electricity generation (`usmelec`)
+
+### (a) 12-month moving average {.tabset .tabset-pills}
+
+The trend rises fairly linearly until about 2008, then levels off.
+
+#### R
+
+```{r ex11a}
+autoplot(usmelec, series = "Data") + autolayer(ma(usmelec, order = 12), series = "12-MA") +
+  ylab("Billion kWh") + ggtitle("US net electricity generation")
+```
+
+#### Python
+
+```{python ex11a-py}
+usmelec = fpp.load("usmelec")
+ma12 = usmelec.rolling(12, center=True).mean().rolling(2, center=True).mean().shift(-1)   # 2x12-MA
+ax = fpp.autoplot(usmelec, labels=["Data"], ylab="Billion kWh", title="US net electricity generation")
+ax_ = ax.plot(fpp.ts_time(usmelec), ma12.to_numpy(), color="C1", label="12-MA"); ax_ = ax.legend(); plt.show()
+```
+
+### (b)–(c) Transformation and differencing {.tabset .tabset-pills}
+
+The seasonal swings grow with the level → Box-Cox with λ ≈ −0.57. One seasonal and one first
+difference make the series stationary (KPSS after differencing is small).
+
+#### R
+
+```{r ex11bc}
+lam_e <- BoxCox.lambda(usmelec); z_e <- BoxCox(usmelec, lam_e)
+c(lambda = lam_e, nsdiffs = nsdiffs(z_e), ndiffs = ndiffs(diff(z_e, 12)))
+ggtsdisplay(diff(diff(z_e, 12)), main = "Differenced transformed usmelec")
+```
+
+#### Python
+
+```{python ex11bc-py}
+lam_e = fpp.box_cox_lambda(usmelec); z_e = fpp.box_cox(usmelec, lam_e)
+print({"lambda": lam_e, "nsdiffs": c8.nsdiffs(z_e), "ndiffs": c8.ndiffs(c8.diff(z_e, 12))})
+ax_ = c8.tsdisplay(c8.diff(c8.diff(z_e, 12)), title="Differenced transformed usmelec"); plt.show()
+```
+
+### (d)–(e) Candidate models, AICc, residuals {.tabset .tabset-pills}
+
+Spikes at lag 12 in ACF → seasonal MA(1); significant early lags in ACF/PACF → small non-seasonal ARMA.
+Among ARIMA(0,1,1)(0,1,1), ARIMA(1,1,1)(0,1,1), ARIMA(2,1,1)(0,1,1) and the automatic
+ARIMA(1,1,3)(2,1,1)$_{12}$, **ARIMA(1,1,1)(0,1,1)$_{12}$** has the lowest AICc (−5082.0, vs −5079.2 for
+the automatic model) and is much simpler, so I choose it. Its residuals show a little remaining
+autocorrelation (the series is long, so the test is powerful) — still usable for forecasting.
+*(Python screens the candidates with `engine = "fast"`, then fits the chosen model exactly.)*
+
+#### R
+
+```{r ex11de}
+cands <- list(c(0,1,1,0,1,1), c(1,1,1,0,1,1), c(2,1,1,0,1,1), c(1,1,3,2,1,1))
+sapply(cands, function(o) Arima(usmelec, order = o[1:3], seasonal = o[4:6], lambda = lam_e)$aicc) %>%
+  setNames(sapply(cands, function(o) sprintf("(%d,%d,%d)(%d,%d,%d)", o[1], o[2], o[3], o[4], o[5], o[6])))
+auto.arima(usmelec, lambda = lam_e)
+(fit_e <- Arima(usmelec, order = c(1, 1, 1), seasonal = c(0, 1, 1), lambda = lam_e))
+checkresiduals(fit_e)
+```
+
+#### Python
+
+```{python ex11de-py}
+cands = [(0,1,1,0,1,1), (1,1,1,0,1,1), (2,1,1,0,1,1), (1,1,3,2,1,1)]
+print(pd.Series({"({},{},{})({},{},{})".format(*o): c8.arima(usmelec, o[:3], o[3:], lambda_=lam_e, engine="fast").model_["aicc"]
+                 for o in cands}).round(1))
+print(c8.model_name(c8.auto_arima(usmelec, lambda_=lam_e)))
+fit_e = c8.arima(usmelec, (1, 1, 1), (0, 1, 1), lambda_=lam_e); c8.describe(fit_e)
+ax_ = c8.check(fit_e)
+```
+
+### (f)–(g) Forecast 15 years {.tabset .tabset-pills}
+
+The EIA's latest figures cannot be downloaded in this offline project; once online, compare the
+forecasts with <https://www.eia.gov/totalenergy/data/monthly/> (Table 7.1). The prediction intervals
+widen quickly: after roughly **3–5 years** they are so wide that the forecasts are of limited practical use.
+
+#### R
+
+```{r ex11fg}
+fc_e <- forecast(fit_e, h = 15 * 12)
+autoplot(fc_e) + ylab("Billion kWh")
+width95 <- fc_e$upper[, 2] - fc_e$lower[, 2]
+round(width95[c(12, 36, 60, 120, 180)], 0)
+```
+
+#### Python
+
+```{python ex11fg-py}
+fc_e = c8.as_forecast(fit_e, 15 * 12)
+ax_ = fpp.plot_forecast(fc_e, ylab="Billion kWh"); plt.show()
+w95 = (fc_e.upper[95] - fc_e.lower[95]).to_numpy()
+np.round(w95[[11, 35, 59, 119, 179]], 0)
+```
+
+# Exercise 12 — Monthly copper prices (`mcopper`)
+
+### (a)–(b) Box-Cox and auto.arima {.tabset .tabset-pills}
+
+λ ≈ 0.19; `auto.arima()` → **ARIMA(0,1,1)** on the transformed data.
+
+#### R
+
+```{r ex12ab}
+lam_c <- BoxCox.lambda(mcopper)
+autoplot(BoxCox(mcopper, lam_c)) + ggtitle("Box-Cox mcopper")
+(fit_c <- auto.arima(mcopper, lambda = lam_c))
+```
+
+#### Python
+
+```{python ex12ab-py}
+mcopper = fpp.load("mcopper"); lam_c = fpp.box_cox_lambda(mcopper)
+ax_ = fpp.autoplot(fpp.box_cox(mcopper, lam_c), title="Box-Cox mcopper"); plt.show()
+fit_c = c8.auto_arima(mcopper, lambda_=lam_c); c8.describe(fit_c)
+```
+
+### (c)–(d) Alternatives; residuals of the best {.tabset .tabset-pills}
+
+ARIMA(0,1,1) has the lowest AICc among the alternatives tried; residuals are close to white noise.
+
+#### R
+
+```{r ex12cd}
+cands <- list(c(0,1,1), c(1,1,0), c(1,1,1), c(0,1,2), c(2,1,0))
+sapply(cands, function(o) Arima(mcopper, order = o, lambda = lam_c)$aicc) %>%
+  setNames(sapply(cands, paste, collapse = ","))
+checkresiduals(fit_c)
+```
+
+#### Python
+
+```{python ex12cd-py}
+cands = [(0, 1, 1), (1, 1, 0), (1, 1, 1), (0, 1, 2), (2, 1, 0)]
+print(pd.Series({",".join(map(str, o)): c8.arima(mcopper, o, lambda_=lam_c).model_["aicc"] for o in cands}).round(2))
+best_c = c8.arima(mcopper, (0, 1, 1), lambda_=lam_c); c8.describe(best_c)
+ax_ = c8.check(best_c)
+```
+
+### (e)–(f) Forecasts; compare with ETS {.tabset .tabset-pills}
+
+ARIMA(0,1,1) forecasts are flat (a random-walk-like model) — reasonable for a commodity price, but they
+cannot anticipate the next boom or bust. `ets()` chooses ETS(M,Ad,N): its damped trend carries the recent
+fall forward a little before flattening. Neither can be expected to forecast turning points of a
+commodity price; their 2–3 year forecasts mostly differ in level.
+
+#### R
+
+```{r ex12ef}
+autoplot(forecast(fit_c, h = 36))
+autoplot(forecast(ets(mcopper), h = 36))
+```
+
+#### Python
+
+```{python ex12ef-py}
+ax_ = fpp.plot_forecast(c8.as_forecast(best_c, 36)); plt.show()
+fe = c8.ets_forecast(mcopper, 36)
+ax_ = fpp.plot_forecast(fe, title=f"Forecasts from {fe.method}"); plt.show()
+```
+
+# Exercise 13 — Seasonal series: `hsales`
+
+### (a)–(b) Transformation and differencing {.tabset .tabset-pills}
+
+The variance of monthly house sales is fairly stable, so **no transformation** is needed. There is strong
+seasonality (`nsdiffs` = 1) and, after the seasonal difference, no further differencing (`ndiffs` = 0).
+
+#### R
+
+```{r ex13ab}
+autoplot(hsales) + ggtitle("Monthly sales of new one-family houses (US)")
+c(nsdiffs = nsdiffs(hsales), ndiffs_after = ndiffs(diff(hsales, 12)))
+ggtsdisplay(diff(hsales, 12), main = "Seasonally differenced hsales")
+```
+
+#### Python
+
+```{python ex13ab-py}
+hsales = fpp.load("hsales")
+ax_ = fpp.autoplot(hsales, title="Monthly sales of new one-family houses (US)"); plt.show()
+print({"nsdiffs": c8.nsdiffs(hsales), "ndiffs_after": c8.ndiffs(c8.diff(hsales, 12))})
+ax_ = c8.tsdisplay(c8.diff(hsales, 12), title="Seasonally differenced hsales"); plt.show()
+```
+
+### (c)–(d) Candidate models; residuals {.tabset .tabset-pills}
+
+The PACF of the seasonally differenced data cuts off after lag 1 (AR(1)) and the seasonal lags suggest a
+seasonal MA(1) or AR terms. Candidates (all $d = 0$, $D = 1$, with drift so comparable):
+ARIMA(1,0,0)(0,1,1), ARIMA(1,0,0)(1,1,0), ARIMA(2,0,0)(0,1,1), ARIMA(1,0,1)(0,1,1).
+**ARIMA(1,0,0)(0,1,1)$_{12}$** has the lowest AICc and white-noise residuals.
+
+#### R
+
+```{r ex13cd}
+cands <- list(c(1,0,0,0,1,1), c(1,0,0,1,1,0), c(2,0,0,0,1,1), c(1,0,1,0,1,1))
+lab13 <- function(o) sprintf("(%d,%d,%d)(%d,%d,%d)", o[1], o[2], o[3], o[4], o[5], o[6])
+sapply(cands, function(o) Arima(hsales, order = o[1:3], seasonal = o[4:6], include.drift = TRUE)$aicc) %>%
+  setNames(sapply(cands, lab13))
+(fit_h <- Arima(hsales, order = c(1, 0, 0), seasonal = c(0, 1, 1), include.drift = TRUE))
+checkresiduals(fit_h)
+```
+
+#### Python
+
+```{python ex13cd-py}
+cands = [(1,0,0,0,1,1), (1,0,0,1,1,0), (2,0,0,0,1,1), (1,0,1,0,1,1)]
+lab13 = lambda o: "({},{},{})({},{},{})".format(*o)
+print(pd.Series({lab13(o): c8.arima(hsales, o[:3], o[3:], include_drift=True).model_["aicc"] for o in cands}).round(2))
+fit_h = c8.arima(hsales, (1, 0, 0), (0, 1, 1), include_drift=True); c8.describe(fit_h)
+ax_ = c8.check(fit_h)
+```
+
+### (e)–(f) 24-month forecasts; compare with ETS {.tabset .tabset-pills}
+
+Both continue the seasonal pattern; ETS(M,N,M) has a flat level, the ARIMA follows the recent recovery
+through its AR(1) term. On a two-year test set the seasonal ARIMA is clearly more accurate (RMSE ≈ 4.5 vs
+≈ 9.2). (Note the estimated seasonal MA coefficient is −1, on the invertibility boundary: the seasonal
+pattern is essentially fixed, i.e. close to deterministic seasonality.)
+
+#### R
+
+```{r ex13ef}
+autoplot(forecast(fit_h, h = 24))
+autoplot(forecast(ets(hsales), h = 24))
+h_tr <- window(hsales, end = c(1993, 11)); h_te <- window(hsales, start = c(1993, 12))
+rbind(ARIMA = accuracy(forecast(Arima(h_tr, order = c(1,0,0), seasonal = c(0,1,1), include.drift = TRUE),
+                                h = 24), h_te)["Test set", c("RMSE", "MAE", "MASE")],
+      ETS   = accuracy(forecast(ets(h_tr), h = 24), h_te)["Test set", c("RMSE", "MAE", "MASE")])
+```
+
+#### Python
+
+```{python ex13ef-py}
+ax_ = fpp.plot_forecast(c8.as_forecast(fit_h, 24)); plt.show()
+fe = c8.ets_forecast(hsales, 24)
+ax_ = fpp.plot_forecast(fe, title=f"Forecasts from {fe.method}"); plt.show()
+h_tr = fpp.window(hsales, end=(1993, 11)); h_te = fpp.window(hsales, start=(1993, 12))
+cols = ["RMSE", "MAE", "MASE"]
+pd.DataFrame({"ARIMA": fpp.accuracy(c8.as_forecast(c8.arima(h_tr, (1, 0, 0), (0, 1, 1), include_drift=True), 24),
+                                    h_te).loc["Test set", cols],
+              "ETS": fpp.accuracy(c8.ets_forecast(h_tr, 24), h_te).loc["Test set", cols]}).T
+```
+
+# Exercise 14 — STL + non-seasonal ARIMA (`stlf`)
+
+### Compare `stlf(method = "arima")` with the seasonal ARIMA {.tabset .tabset-pills}
+
+`stlf()` removes the seasonality with STL, fits a non-seasonal ARIMA to the seasonally adjusted data,
+and adds back the last year's seasonal pattern. On the same test set the seasonal ARIMA is a little more
+accurate here; the STL approach is attractive when the seasonal pattern changes slowly, and it is fast.
+
+#### R
+
+```{r ex14}
+autoplot(stlf(hsales, method = "arima", h = 24))
+rbind(STLF  = accuracy(stlf(h_tr, method = "arima", h = 24), h_te)["Test set", c("RMSE", "MAE", "MASE")],
+      SARIMA = accuracy(forecast(Arima(h_tr, order = c(1,0,0), seasonal = c(0,1,1), include.drift = TRUE),
+                                 h = 24), h_te)["Test set", c("RMSE", "MAE", "MASE")])
+```
+
+#### Python
+
+```{python ex14-py}
+fs = c8.stlf_arima(hsales, 24)
+ax_ = fpp.plot_forecast(fs, title=f"Forecasts from {fs.method}"); plt.show()
+pd.DataFrame({"STLF": fpp.accuracy(c8.stlf_arima(h_tr, 24), h_te).loc["Test set", cols],
+              "SARIMA": fpp.accuracy(c8.as_forecast(c8.arima(h_tr, (1, 0, 0), (0, 1, 1), include_drift=True), 24),
+                                     h_te).loc["Test set", cols]}).T
+```
+
+# Exercise 15 — Seasonal ARIMA for the retail series
+
+*(a) Develop a seasonal ARIMA for the retail series; (b) compare with forecasts from earlier chapters;
+(c) compare with up-to-date ABS data.*
+
+### (a)–(b) Fit and compare on a test set {.tabset .tabset-pills}
+
+I hold out the last two years and compare the seasonal ARIMA with the earlier chapters' methods:
+seasonal naïve (Ch. 3) and ETS / Holt-Winters (Ch. 7).
+
+#### R
+
+```{r ex15, eval=has_retail}
+r_tr <- window(myts, end = c(2011, 12)); r_te <- window(myts, start = 2012)
+fit_r <- auto.arima(r_tr, lambda = lam_r)
+fit_r
+checkresiduals(fit_r)
+h_r <- length(r_te)
+rbind(SARIMA = accuracy(forecast(fit_r, h = h_r), r_te)["Test set", c("RMSE", "MAE", "MASE")],
+      SNAIVE = accuracy(snaive(r_tr, h = h_r), r_te)["Test set", c("RMSE", "MAE", "MASE")],
+      ETS    = accuracy(forecast(ets(r_tr), h = h_r), r_te)["Test set", c("RMSE", "MAE", "MASE")])
+autoplot(forecast(fit_r, h = h_r)) + autolayer(r_te, series = "Test data")
+```
+
+#### Python
+
+```{python ex15-py}
+if has_retail:
+    r_tr = fpp.window(myts, end=(2011, 12)); r_te = fpp.window(myts, start=2012)
+    fit_r = c8.auto_arima(r_tr, lambda_=lam_r); c8.describe(fit_r)
+    ax_ = c8.check(fit_r)
+    h_r = len(r_te); cols = ["RMSE", "MAE", "MASE"]
+    print(pd.DataFrame({"SARIMA": fpp.accuracy(c8.as_forecast(fit_r, h_r), r_te).loc["Test set", cols],
+                        "SNAIVE": fpp.accuracy(fpp.snaive(r_tr, h=h_r), r_te).loc["Test set", cols],
+                        "ETS": fpp.accuracy(c8.ets_forecast(r_tr, h_r), r_te).loc["Test set", cols]}).T)
+    ax = fpp.plot_forecast(c8.as_forecast(fit_r, h_r))
+    ax_ = ax.plot(fpp.ts_time(r_te), r_te.to_numpy(), color="C3", label="Test data"); plt.show()
+else:
+    print("retail.xlsx not available")
+```
+
+**(c)** Newer ABS data (Cat. 8501.0, Table 11) can be downloaded from the ABS website and appended to
+`myts` (same series ID); then compute `accuracy()` of each model's forecasts against the new values.
+This step needs internet access and is left for when the project is run online.
+
+# Exercise 16 — Sheep population of England and Wales (`sheep`)
+
+### (a) Time plot {.tabset .tabset-pills}
+
+#### R
+
+```{r ex16a}
+autoplot(sheep) + ylab("Millions") + ggtitle("Sheep in England and Wales")
+```
+
+#### Python
+
+```{python ex16a-py}
+sheep = fpp.load("sheep")
+ax_ = fpp.autoplot(sheep, ylab="Millions", title="Sheep in England and Wales"); plt.show()
+```
+
+**(b)** $y_t - y_{t-1} = \phi_1(y_{t-1}-y_{t-2}) + \phi_2(y_{t-2}-y_{t-3}) + \phi_3(y_{t-3}-y_{t-4}) + \varepsilon_t$
+is an AR(3) on the first differences: **ARIMA(3,1,0)** ($p = 3, d = 1, q = 0$).
+
+### (c) ACF/PACF of the differenced data {.tabset .tabset-pills}
+
+The PACF of the differenced series has significant spikes at lags 1–3 and nothing after, while the ACF
+decays in a damped sine-wave pattern → AR(3) on the differences.
+
+#### R
+
+```{r ex16c}
+ggtsdisplay(diff(sheep), main = "Differenced sheep")
+```
+
+#### Python
+
+```{python ex16c-py}
+ax_ = c8.tsdisplay(c8.diff(sheep), title="Differenced sheep"); plt.show()
+```
+
+### (d)–(e) Forecasts by hand, then with R/Python {.tabset .tabset-pills}
+
+With $\phi = (0.42, -0.20, -0.30)$ and the last values 1648, 1665, 1627, 1791, 1797 (1935–1939):
+$\hat y_{1940} = 1797 + 0.42(1797-1791) - 0.20(1791-1627) - 0.30(1627-1665) = 1778.1$, then
+$\hat y_{1941} \approx 1719.8$, $\hat y_{1942} \approx 1697.3$. The fitted model's forecasts
+(1778.0, 1718.9, 1696.0) differ slightly only because the estimated coefficients are not rounded.
+
+#### R
+
+```{r ex16de}
+phi <- c(0.42, -0.20, -0.30); y <- as.numeric(sheep); n <- length(y)
+f <- c(y, rep(NA, 3))
+for (h in 1:3) { i <- n + h; d <- diff(f[(i - 4):(i - 1)]); f[i] <- f[i - 1] + sum(phi * rev(d)) }
+by_hand <- tail(f, 3)
+fit_s <- Arima(sheep, order = c(3, 1, 0)); fit_s
+rbind(by_hand = by_hand, forecast = forecast(fit_s, h = 3)$mean)
+```
+
+#### Python
+
+```{python ex16de-py}
+phi = np.array([0.42, -0.20, -0.30]); f = list(sheep.to_numpy())
+for h in range(3):
+    d = np.diff(f[-4:])                       # last three differences, oldest first
+    f.append(f[-1] + np.sum(phi * d[::-1]))
+fit_s = c8.arima(sheep, (3, 1, 0)); c8.describe(fit_s)
+pd.DataFrame({"by_hand": f[-3:], "forecast": c8.as_forecast(fit_s, 3).mean.to_numpy()},
+             index=[1940, 1941, 1942]).T
+```
+
+# Exercise 17 — US bituminous coal production (`bicoal`)
+
+### (a) Time plot {.tabset .tabset-pills}
+
+#### R
+
+```{r ex17a}
+autoplot(bicoal) + ylab("Millions of tons") + ggtitle("US bituminous coal production")
+```
+
+#### Python
+
+```{python ex17a-py}
+bicoal = fpp.load("bicoal")
+ax_ = fpp.autoplot(bicoal, ylab="Millions of tons", title="US bituminous coal production"); plt.show()
+```
+
+**(b)** $y_t = c + \phi_1y_{t-1} + \phi_2y_{t-2} + \phi_3y_{t-3} + \phi_4y_{t-4} + \varepsilon_t$ is **ARIMA(4,0,0)**.
+
+### (c) Why AR(4)? {.tabset .tabset-pills}
+
+The series is stationary (`ndiffs` = 0); the ACF decays/oscillates while the PACF has a significant spike at
+lag 4 and nothing beyond → AR(4).
+
+#### R
+
+```{r ex17c}
+c(ndiffs = ndiffs(bicoal))
+ggtsdisplay(bicoal, main = "bicoal")
+```
+
+#### Python
+
+```{python ex17c-py}
+print({"ndiffs": c8.ndiffs(bicoal)})
+ax_ = c8.tsdisplay(bicoal, title="bicoal"); plt.show()
+```
+
+### (d)–(e) Forecasts by hand, then with R/Python {.tabset .tabset-pills}
+
+With $c = 162$, $\phi = (0.83, -0.34, 0.55, -0.38)$ and last values 467, 512, 534, 552, 545 (1964–68):
+$\hat y_{1969} = 162 + 0.83(545) - 0.34(552) + 0.55(534) - 0.38(512) = 525.8$, then 513.8 and 499.7.
+The fitted model gives 527.6, 517.2, 503.8. The gap (about 2–4 million tons) comes from rounding the
+published coefficients: each $\phi$ is multiplied by values around 500, so a rounding error of 0.005 in one
+coefficient already moves the forecast by 2.5.
+(Note R reports the *mean* $\mu = 481.5$; the constant is $c = \mu(1-\sum\phi_i) \approx 162$.)
+
+#### R
+
+```{r ex17de}
+phi <- c(0.83, -0.34, 0.55, -0.38); c0 <- 162; f <- as.numeric(bicoal)
+for (h in 1:3) { n <- length(f); f <- c(f, c0 + sum(phi * f[n:(n - 3)])) }
+fit_b <- Arima(bicoal, order = c(4, 0, 0)); fit_b
+c(implied_c = unname(coef(fit_b)["intercept"] * (1 - sum(coef(fit_b)[1:4]))))
+rbind(by_hand = tail(f, 3), forecast = forecast(fit_b, h = 3)$mean)
+```
+
+#### Python
+
+```{python ex17de-py}
+phi = np.array([0.83, -0.34, 0.55, -0.38]); c0 = 162; f = list(bicoal.to_numpy())
+for h in range(3):
+    f.append(c0 + np.sum(phi * np.array(f[-1:-5:-1])))
+fit_b = c8.arima(bicoal, (4, 0, 0)); c8.describe(fit_b)
+cb = c8.coefs(fit_b)
+print({"implied_c": cb["intercept"] * (1 - cb[["ar1", "ar2", "ar3", "ar4"]].sum())})
+pd.DataFrame({"by_hand": f[-3:], "forecast": c8.as_forecast(fit_b, 3).mean.to_numpy()},
+             index=[1969, 1970, 1971]).T
+```
+
+# Exercise 18 — Your own series: ARIMA vs ETS
+
+*The book's exercise uses the `rdatamarket` package, but DataMarket has closed and that package no longer
+works. I use a series from the book's packages instead: quarterly UK passenger-car production
+(`ukcars`, expsmooth package), forecasting four years (16 quarters) ahead.*
+
+### (a)–(d) ARIMA: identify, check, forecast {.tabset .tabset-pills}
+
+After a seasonal difference the series still wanders a little; `auto.arima()` picks
+ARIMA(1,0,1)(1,1,2)$_4$. The residuals pass the Ljung-Box test.
+
+#### R
+
+```{r ex18ad}
+ggtsdisplay(ukcars, main = "UK passenger car production")
+ggtsdisplay(diff(ukcars, 4), main = "Seasonally differenced")
+(fit_u <- auto.arima(ukcars))
+checkresiduals(fit_u)
+autoplot(forecast(fit_u, h = 16))
+```
+
+#### Python
+
+```{python ex18ad-py}
+ukcars = fpp.load("ukcars")
+ax_ = c8.tsdisplay(ukcars, title="UK passenger car production"); plt.show()
+ax_ = c8.tsdisplay(c8.diff(ukcars, 4), title="Seasonally differenced"); plt.show()
+fit_u = c8.auto_arima(ukcars); c8.describe(fit_u)
+fit_u_r = c8.arima(ukcars, (1, 0, 1), (1, 1, 2)); c8.describe(fit_u_r)       # R's choice, for comparison
+ax_ = c8.check(fit_u_r)
+ax_ = fpp.plot_forecast(c8.as_forecast(fit_u_r, 16)); plt.show()
+```
+
+### (e)–(g) ETS: identify, check, forecast {.tabset .tabset-pills}
+
+`ets()` picks ETS(A,N,A). Its residuals show some autocorrelation (Ljung-Box p ≈ 0.02), while the
+ARIMA's are borderline (p ≈ 0.05).
+
+#### R
+
+```{r ex18eg}
+(fit_ue <- ets(ukcars))
+checkresiduals(fit_ue)
+autoplot(forecast(fit_ue, h = 16))
+```
+
+#### Python
+
+```{python ex18eg-py}
+fe_u = c8.ets_forecast(ukcars, 16)
+print("ETS model:", fe_u.method)
+ax_ = fpp.checkresiduals(fe_u.residuals, df=0, m=4, title=f"Residuals from {fe_u.method}")
+ax_ = fpp.plot_forecast(fe_u, title=f"Forecasts from {fe_u.method}"); plt.show()
+```
+
+### (h) Which do I prefer? {.tabset .tabset-pills}
+
+AICc cannot compare the two classes, so I use a test set (last 4 years).
+
+#### R
+
+```{r ex18h}
+u_tr <- window(ukcars, end = c(2001, 1)); u_te <- window(ukcars, start = c(2001, 2))
+rbind(ARIMA = accuracy(forecast(auto.arima(u_tr), h = 16), u_te)["Test set", c("RMSE", "MAE", "MASE")],
+      ETS   = accuracy(forecast(ets(u_tr), h = 16), u_te)["Test set", c("RMSE", "MAE", "MASE")])
+```
+
+#### Python
+
+```{python ex18h-py}
+u_tr = fpp.window(ukcars, end=(2001, 1)); u_te = fpp.window(ukcars, start=(2001, 2))
+cols = ["RMSE", "MAE", "MASE"]
+pd.DataFrame({"ARIMA": fpp.accuracy(c8.as_forecast(c8.auto_arima(u_tr), 16), u_te).loc["Test set", cols],
+              "ETS": fpp.accuracy(c8.ets_forecast(u_tr, 16), u_te).loc["Test set", cols]}).T
+```
+
+ETS(A,N,A) is more accurate on the hold-out period (RMSE ≈ 42 vs ≈ 46), so I prefer ETS for forecasting
+UK car production, even though neither model's residuals are perfect.
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts. <https://otexts.com/fpp2/>*
