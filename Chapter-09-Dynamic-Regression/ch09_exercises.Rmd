@@ -1,0 +1,630 @@
+---
+title: "Chapter 9 — Exercises"
+subtitle: "Section 9.7 · Forecasting: Principles and Practice (2nd ed.) · solutions in R and Python"
+author: "Milsort Kemboi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+source("../R/setup.R")
+retail_file <- "../data/external/retail.xlsx"
+if (!file.exists(retail_file)) {
+  try(download.file("https://otexts.com/fpp2/extrafiles/retail.xlsx", retail_file,
+                    mode = "wb", quiet = TRUE), silent = TRUE)
+}
+has_retail <- file.exists(retail_file) && file.size(retail_file) > 1000
+```
+
+```{python setup-py, include=FALSE}
+import os, sys, warnings
+sys.path.insert(0, os.path.abspath("../python"))
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+import statsmodels.formula.api as smf
+import fpp
+import fpp_ch09 as c9
+from statsforecast.models import AutoARIMA, ARIMA, AutoETS
+plt.rcParams.update({"figure.figsize": (8, 4.2), "figure.dpi": 110})
+RETAIL = "../data/external/retail.xlsx"
+has_retail = os.path.exists(RETAIL) and os.path.getsize(RETAIL) > 1000
+```
+
+> **Acknowledgement.** Exercises from Section 9.7 of *Forecasting: Principles and Practice*
+> (2nd ed.) by **Rob J Hyndman and George Athanasopoulos** (<https://otexts.com/fpp2/>).
+> The questions are paraphrased; the answers are my own.
+
+# Exercise 1 — Advertising and sales (`advert`)
+
+*Monthly sales and advertising for an automotive parts company.*
+
+### a. Plot the data. Why use `facets = TRUE`? {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1a}
+autoplot(advert, facets = TRUE) + xlab("Month") + ylab("") + ggtitle("Advertising and sales")
+```
+
+#### Python
+
+```{python ex1a-py}
+advert = fpp.load("advert")
+p_ = fpp.autoplot(advert, facets=True, xlab="Month", title="Advertising and sales")
+plt.show()
+```
+
+The two series are on different scales; separate panels (each with its own y-axis) show both
+patterns clearly, whereas a single panel would flatten the smaller series.
+
+### b. Standard regression with `tslm()` {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1b}
+fit_lm <- tslm(sales ~ advert, data = advert)
+summary(fit_lm)$coefficients
+```
+
+#### Python
+
+```{python ex1b-py}
+fit_lm = smf.ols("sales ~ advert", data=advert).fit()
+fit_lm.summary2().tables[1].round(4)
+```
+
+### c. The residuals are autocorrelated {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1c}
+checkresiduals(fit_lm)
+```
+
+#### Python
+
+```{python ex1c-py}
+from statsmodels.stats.diagnostic import acorr_breusch_godfrey
+res = pd.Series(fit_lm.resid.to_numpy(), index=advert.index)
+res.attrs = dict(advert.attrs)
+p_ = fpp.checkresiduals(res, df=2, lag=7, title="Residuals from linear regression")   # plots + Ljung-Box
+bg = acorr_breusch_godfrey(fit_lm, nlags=5)   # same order R uses here
+print(f"Breusch-Godfrey LM = {bg[0]:.3f}, p-value = {bg[1]:.4f}")
+```
+
+The residual ACF has a large spike at lag 1 and the Breusch–Godfrey test is significant: the
+errors are autocorrelated, so OLS standard errors and tests cannot be trusted.
+
+### d. `Arima(..., order = c(0,0,0))` instead {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1d}
+(fit_arima0 <- Arima(advert[, "sales"], xreg = advert[, "advert"], order = c(0, 0, 0)))
+rbind(tslm = coef(fit_lm), Arima000 = coef(fit_arima0))
+```
+
+#### Python
+
+```{python ex1d-py}
+fit0 = ARIMA(order=(0, 0, 0), include_mean=True).fit(advert["sales"].to_numpy(dtype=float), X=advert[["advert"]].to_numpy(dtype=float))
+pd.DataFrame([fit_lm.params.to_numpy(), c9.coefs(fit0).to_numpy()], columns=["intercept", "advert"],
+             index=["OLS", "ARIMA(0,0,0)"]).round(4)
+```
+
+The coefficients are the same — ARIMA(0,0,0) errors *is* ordinary regression — but `Arima` uses
+maximum likelihood, so the error variance (divisor n instead of n − k) and the standard errors differ
+slightly, and it reports AIC/AICc on the likelihood scale.
+
+### e. Let `auto.arima()` choose the error model {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1e}
+(fit_auto <- auto.arima(advert[, "sales"], xreg = advert[, "advert"]))
+checkresiduals(fit_auto)
+```
+
+#### Python
+
+```{python ex1e-py}
+fit_auto = AutoARIMA().fit(advert["sales"].to_numpy(dtype=float), X=advert[["advert"]].to_numpy(dtype=float))
+print(c9.arima_label(fit_auto))
+print(c9.coefs(fit_auto).round(4))
+res = pd.Series(fit_auto.model_["residuals"], index=advert.index)
+res.attrs = dict(advert.attrs)
+p_ = fpp.checkresiduals(res, df=c9.arma_df(fit_auto), lag=5, title="Residuals from " + c9.arima_label(fit_auto))
+```
+
+`auto.arima` chooses ARIMA(0,1,0) errors — a regression in differences. The advertising
+coefficient changes noticeably (it now measures the effect of a *change* in advertising on the
+*change* in sales), the intercept disappears, and the residuals now look like white noise.
+
+### f. Forecasts with advertising = 10 units for six months {.tabset .tabset-pills}
+
+#### R
+
+```{r ex1f}
+fc_adv <- forecast(fit_auto, xreg = rep(10, 6))
+autoplot(fc_adv) + ylab("Sales")
+fc_adv
+```
+
+#### Python
+
+```{python ex1f-py}
+y_sales = advert["sales"]
+y_sales.attrs = dict(advert.attrs)
+fc_adv = c9.sf_forecast(fit_auto, y_sales, 6, X_future=np.full((6, 1), 10.0))
+p_ = fpp.plot_forecast(fc_adv, ylab="Sales")
+plt.show()
+fc_adv.summary().round(3)
+```
+
+# Exercise 2 — Lake Huron (`huron`)
+
+### a. Piecewise linear trend with a knot at 1920 and ARMA errors {.tabset .tabset-pills}
+
+#### R
+
+```{r ex2a}
+t <- time(huron)
+xreg_h <- cbind(t = t, t_after1920 = pmax(t - 1920, 0))
+(fit_huron <- auto.arima(huron, xreg = xreg_h, d = 0))
+checkresiduals(fit_huron)
+```
+
+#### Python
+
+```{python ex2a-py}
+huron = fpp.load("huron")
+th = fpp.ts_time(huron).astype(float)
+X_h = np.column_stack([th, np.maximum(th - 1920, 0)])
+fit_huron = AutoARIMA(d=0).fit(huron.to_numpy(), X=X_h)
+print(c9.arima_label(fit_huron))
+print(c9.coefs(fit_huron).round(4))
+res = pd.Series(fit_huron.model_["residuals"], index=huron.index)
+res.attrs = dict(huron.attrs)
+p_ = fpp.checkresiduals(res, df=c9.arma_df(fit_huron), title="Residuals from " + c9.arima_label(fit_huron))
+```
+
+The lake level falls until 1920 and is roughly flat afterwards; the errors need an AR(2) structure
+(level shocks persist for several years).
+
+### b. Forecast 30 years {.tabset .tabset-pills}
+
+#### R
+
+```{r ex2b}
+tf <- max(t) + 1:30
+fc_huron <- forecast(fit_huron, xreg = cbind(t = tf, t_after1920 = pmax(tf - 1920, 0)))
+autoplot(fc_huron) + ylab("Lake level (feet)")
+```
+
+#### Python
+
+```{python ex2b-py}
+tf = th[-1] + np.arange(1, 31)
+fc_huron = c9.sf_forecast(fit_huron, huron, 30, X_future=np.column_stack([tf, np.maximum(tf - 1920, 0)]))
+p_ = fpp.plot_forecast(fc_huron, ylab="Lake level (feet)")
+plt.show()
+```
+
+Forecasts follow the (almost flat) post-1920 trend; the AR errors make the first few years revert
+from the last observed level toward that line, and the intervals stabilise because the errors are stationary.
+
+# Exercise 3 — Motel accommodation in Victoria (`motel`)
+
+*Note:* the `fma` version of `motel` installed here has only `Roomnights` and `Takings`, so the CPI is
+**estimated** (part b) from the quarterly Melbourne CPI (`fma::cpimel`, 1980 Q1–1995 Q2) by placing each
+quarterly value at the middle month of its quarter and interpolating linearly. If your copy of `motel`
+already has a `CPI` column, use that instead.
+
+### a. Average cost of a night's accommodation {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3a}
+cost <- motel[, "Takings"] * 1000 / motel[, "Roomnights"]   # Takings ($m) / room nights ('000) -> $ per night
+head(cost)
+```
+
+#### Python
+
+```{python ex3a-py}
+motel = fpp.load("motel")
+cost = motel["Takings"] * 1000 / motel["Roomnights"]
+cost.attrs = dict(motel.attrs)
+cost.name = "cost"
+cost.head()
+```
+
+### b. Estimate the monthly CPI {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3b}
+cpi <- ts(approx(x = seq(2, by = 3, length.out = length(cpimel)), y = cpimel,
+                 xout = seq_along(cost), rule = 2)$y, start = start(cost), frequency = 12)
+autoplot(cpi) + autolayer(ts(as.numeric(cpimel), start = c(1980, 2), deltat = 0.25), series = "quarterly CPI") +
+  ylab("CPI (Melbourne)")
+```
+
+#### Python
+
+```{python ex3b-py}
+cpimel = fpp.load("cpimel")
+mid = 2 + 3 * np.arange(len(cpimel))                   # middle month of each quarter (1-based)
+cpi = pd.Series(np.interp(np.arange(1, len(cost) + 1), mid, cpimel.to_numpy()), index=cost.index, name="cpi")
+cpi.attrs = dict(motel.attrs)
+p_ = fpp.autoplot(cpi, ylab="CPI (Melbourne)")
+plt.show()
+```
+
+### c. Plot both series; why logs? {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3c}
+autoplot(cbind(`Average cost ($)` = cost, CPI = cpi), facets = TRUE) + ylab("")
+```
+
+#### Python
+
+```{python ex3c-py}
+both = pd.DataFrame({"Average cost ($)": cost, "CPI": cpi})
+both.attrs = dict(motel.attrs)
+p_ = fpp.autoplot(both, facets=True)
+plt.show()
+```
+
+Both series grow roughly exponentially and the seasonal swings in cost grow with its level. Logs
+(i) stabilise the variance, (ii) turn exponential growth into linear growth, and (iii) make the
+regression coefficient an **elasticity**: the % change in price for a 1% change in CPI — the natural way
+to relate a price to a price index.
+
+### d. Regression with ARIMA errors {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3d}
+(fit_motel <- auto.arima(cost, xreg = log(cpi), lambda = 0))
+checkresiduals(fit_motel)
+```
+
+#### Python
+
+```{python ex3d-py}
+fit_motel = AutoARIMA(season_length=12).fit(np.log(cost.to_numpy()), X=np.log(cpi.to_numpy())[:, None])
+print(c9.arima_label(fit_motel))
+print(c9.coefs(fit_motel).round(4))
+res = pd.Series(fit_motel.model_["residuals"], index=cost.index)
+res.attrs = dict(motel.attrs)
+p_ = fpp.checkresiduals(res, df=c9.arma_df(fit_motel), title="Residuals from " + c9.arima_label(fit_motel))
+```
+
+Reasoning: log price on log CPI (an elasticity model); `auto.arima` takes a seasonal difference and adds
+AR and seasonal ARMA terms for the remaining dynamics (R picks ARIMA(4,0,0)(1,1,1)\[12\] errors, Python a
+similar (2,0,1)(2,1,1)\[12\]). The CPI coefficient is close to 1: accommodation prices rise in line with
+general prices. 
+
+### e. Forecast the average price per room for 12 months (forecast CPI first) {.tabset .tabset-pills}
+
+#### R
+
+```{r ex3e}
+fit_cpi <- auto.arima(cpi, lambda = 0)
+cpi_fc <- forecast(fit_cpi, h = 12)$mean
+fc_motel <- forecast(fit_motel, xreg = log(cpi_fc))
+autoplot(fc_motel) + ylab("Average price per room night ($)")
+```
+
+#### Python
+
+```{python ex3e-py}
+fit_cpi = AutoARIMA(season_length=12).fit(np.log(cpi.to_numpy()))
+cpi_fc = np.exp(fit_cpi.predict(h=12)["mean"])
+fc_motel = c9.sf_forecast(fit_motel, cost, 12, X_future=np.log(cpi_fc)[:, None], lambda_=0)
+p_ = fpp.plot_forecast(fc_motel, ylab="Average price per room night ($)")
+plt.show()
+```
+
+Remember the intervals ignore the uncertainty in the CPI forecasts, so they are too narrow.
+
+# Exercise 4 — US gasoline: harmonic regression with a piecewise trend (`gasoline`)
+
+### a. `tslm()` with Fourier terms and a piecewise linear trend; choose knots and K {.tabset .tabset-pills}
+
+The series rises until about 2007, falls until about 2013 and rises again. Knots are searched on a
+half-year grid (with K = 10), then K = 1, …, 26 is chosen by AICc.
+
+#### R
+
+```{r ex4a}
+t <- time(gasoline)
+grid <- expand.grid(k1 = seq(2006, 2009, by = 0.5), k2 = seq(2011, 2014, by = 0.5))
+grid$AICc <- apply(grid, 1, function(k) {
+  tb1 <- pmax(t - k[1], 0); tb2 <- pmax(t - k[2], 0)
+  CV(tslm(gasoline ~ trend + tb1 + tb2 + fourier(gasoline, K = 10)))["AICc"]
+})
+(knots <- grid[which.min(grid$AICc), ])
+tb1 <- pmax(t - knots$k1, 0); tb2 <- pmax(t - knots$k2, 0)
+aicc_K <- sapply(1:26, function(K) {
+  F <- fourier(gasoline, K = K); CV(tslm(gasoline ~ trend + tb1 + tb2 + F))["AICc"]
+})
+(K_best <- which.min(aicc_K))
+F <- fourier(gasoline, K = K_best)
+fit_gas_lm <- tslm(gasoline ~ trend + tb1 + tb2 + F)
+autoplot(gasoline, series = "Data") + autolayer(fitted(fit_gas_lm), series = "Fitted") + ylab("Million barrels/day")
+```
+
+#### Python
+
+```{python ex4a-py}
+gas = fpp.load("gasoline")
+tg = fpp.ts_time(gas)
+n = len(gas)
+trend = np.arange(1, n + 1)
+def design(k1, k2, K):
+    d = pd.DataFrame({"trend": trend, "tb1": np.maximum(tg - k1, 0), "tb2": np.maximum(tg - k2, 0)})
+    F = c9.fourier(n, fpp.frequency(gas), K)
+    F.columns = [c.replace("-", "_") for c in F.columns]
+    return pd.concat([d, F], axis=1)
+def fit_lm(X):
+    import statsmodels.api as sm
+    return sm.OLS(gas.to_numpy(), sm.add_constant(X)).fit()
+grid = [(k1, k2, c9.cv_lm(fit_lm(design(k1, k2, 10)))["AICc"])
+        for k1 in np.arange(2006, 2009.01, 0.5) for k2 in np.arange(2011, 2014.01, 0.5)]
+k1, k2, _a = min(grid, key=lambda r: r[2])
+print("knots:", k1, k2)
+aicc_K = [c9.cv_lm(fit_lm(design(k1, k2, K)))["AICc"] for K in range(1, 27)]
+K_best = int(np.argmin(aicc_K)) + 1
+print("best K:", K_best)
+X_gas = design(k1, k2, K_best)
+fit_gas_lm = fit_lm(X_gas)
+fig, ax = plt.subplots()
+p_ = ax.plot(tg, gas.to_numpy(), label="Data", lw=0.8)
+p_ = ax.plot(tg, fit_gas_lm.fittedvalues, label="Fitted", lw=1)
+p_ = ax.legend()
+plt.show()
+```
+
+Both languages choose knots at **2007 and 2013** and **K = 12** Fourier pairs.
+
+### b. Refit with `auto.arima()` to allow correlated errors {.tabset .tabset-pills}
+
+With 1355 weekly observations and ~27 regressors a full `auto.arima` search is slow, so the search is
+restricted to non-seasonal ARMA errors with p, q ≤ 3 (the Fourier terms already handle seasonality and
+the piecewise trend handles the level, so d = 0).
+
+#### R
+
+```{r ex4b}
+X_gas <- cbind(trend = seq_along(gasoline), tb1 = tb1, tb2 = tb2, F)
+(fit_gas <- auto.arima(gasoline, xreg = X_gas, seasonal = FALSE, d = 0, max.p = 3, max.q = 3))
+```
+
+#### Python
+
+```{python ex4b-py}
+fit_gas = AutoARIMA(seasonal=False, d=0, max_p=3, max_q=3).fit(gas.to_numpy(), X=X_gas.to_numpy(dtype=float))
+print(c9.arima_label(fit_gas))
+print(c9.coefs(fit_gas).iloc[:6].round(4))
+```
+
+### c. Check the residuals {.tabset .tabset-pills}
+
+#### R
+
+```{r ex4c}
+checkresiduals(fit_gas)
+```
+
+#### Python
+
+```{python ex4c-py}
+res = pd.Series(fit_gas.model_["residuals"], index=gas.index)
+res.attrs = dict(gas.attrs)
+p_ = fpp.checkresiduals(res, df=c9.arma_df(fit_gas), title="Residuals from " + c9.arima_label(fit_gas))
+```
+
+The ACF shows only small spikes; the Ljung–Box test (over two years of lags) is borderline
+(p ≈ 0.01–0.02), largely driven by a few early-sample spikes and the slowly changing seasonal shape.
+That is close enough to white noise for forecasting; if you want cleaner residuals, try starting the
+series later (e.g. 2000) or allowing a few more ARMA terms. *(R uses 104.36 lags because the period is 52.18; Python rounds to 104.)*
+
+### d. Forecast the next year (52 weeks) {.tabset .tabset-pills}
+
+#### R
+
+```{r ex4d}
+h <- 52
+tf <- t[length(t)] + (1:h) / frequency(gasoline)
+X_fut <- cbind(trend = length(gasoline) + 1:h, tb1 = pmax(tf - knots$k1, 0), tb2 = pmax(tf - knots$k2, 0),
+               fourier(gasoline, K = K_best, h = h))
+colnames(X_fut) <- colnames(X_gas)
+fc_gas <- forecast(fit_gas, xreg = X_fut)
+autoplot(fc_gas, include = 260) + ylab("Million barrels/day")
+```
+
+#### Python
+
+```{python ex4d-py}
+h = 52
+tf = tg[-1] + np.arange(1, h + 1) / fpp.frequency(gas)
+Ff = c9.fourier(n, fpp.frequency(gas), K_best, h=h)
+X_fut = np.column_stack([n + np.arange(1, h + 1), np.maximum(tf - k1, 0), np.maximum(tf - k2, 0), Ff.to_numpy()])
+fc_gas = c9.sf_forecast(fit_gas, gas, h, X_future=X_fut)
+p_ = fpp.plot_forecast(fc_gas, include=260, ylab="Million barrels/day")
+plt.show()
+```
+
+# Exercise 5 — Electricity consumption and heating/cooling degrees (conceptual)
+
+The analyst's model: $y_t = b_1 x_{1,t} + b_2 x_{2,t} + \eta_t$ with $y_t = \log Y_t$,
+$x_{1,t} = \sqrt{\text{heating degrees}}$, $x_{2,t} = \sqrt{\text{cooling degrees}}$ and
+$$(1-B)(1-B^{12})\eta_t = (1-\theta_1 B)(1-\Theta_1 B^{12} - \Theta_2 B^{24})\varepsilon_t .$$
+Estimates: $b_1 = 0.0077$, $b_2 = 0.0208$, $\theta_1 = 0.5830$, $\Theta_1 = -0.5373$, $\Theta_2 = -0.4667$.
+
+**a.** The errors follow an **ARIMA(0,1,1)(0,1,2)\[12\]** model: one regular and one seasonal difference,
+a non-seasonal MA(1) and a seasonal MA(2).
+
+**b.** Because $y$ is in logs, a one-unit increase in $\sqrt{\text{heating degrees}}$ multiplies monthly
+electricity use by $e^{0.0077} \approx 1.0077$ (+0.77%), and a one-unit increase in
+$\sqrt{\text{cooling degrees}}$ by $e^{0.0208} \approx 1.021$ (+2.1%). Both effects are positive (more
+heating *or* cooling means more electricity) and cooling has the larger per-unit effect; the square
+roots mean each extra degree adds less than the one before.
+
+**c.** Differencing everything gives a form ready for forecasting:
+$$y'_t = b_1 x'_{1,t} + b_2 x'_{2,t} + \varepsilon_t - \theta_1\varepsilon_{t-1} - \Theta_1\varepsilon_{t-12} + \theta_1\Theta_1\varepsilon_{t-13} - \Theta_2\varepsilon_{t-24} + \theta_1\Theta_2\varepsilon_{t-25},$$
+where $z'_t = (1-B)(1-B^{12})z_t = z_t - z_{t-1} - z_{t-12} + z_{t-13}$. Re-arranged,
+$y_t = y_{t-1} + y_{t-12} - y_{t-13} + b_1 x'_{1,t} + b_2 x'_{2,t} + (\text{MA terms})$.
+
+**d.** Obtain forecasts (or scenarios, e.g. long-run monthly averages or weather-bureau outlooks) of heating
+and cooling degrees for the next 12 months, transform them ($\sqrt{\cdot}$), plug them into the equation
+above with future $\varepsilon$ set to zero (past $\varepsilon$ from the residuals), iterate forward month
+by month, then back-transform with $\exp(\cdot)$ (optionally bias-adjusted). Intervals come from the ARIMA
+error variance and ignore the uncertainty in the temperature forecasts.
+
+**e.** The monthly data are strongly autocorrelated and seasonal. If ordinary regression were used,
+the coefficient estimates would be inefficient, the standard errors, t-tests and p-values invalid (usually
+too optimistic — spurious significance), and the AIC misleading. The $\eta_t$ model also carries the
+information in recent errors forward, which a static regression throws away, so it materially improves the
+forecasts (especially at short horizons) and gives honest prediction intervals.
+
+### Effects of the estimated coefficients (b) {.tabset .tabset-pills}
+
+#### R
+
+```{r ex5}
+b <- c(heating = 0.0077, cooling = 0.0208)
+round(100 * (exp(b) - 1), 2)   # % change in electricity per unit increase in sqrt(degrees)
+```
+
+#### Python
+
+```{python ex5-py}
+b = pd.Series({"heating": 0.0077, "cooling": 0.0208})
+(100 * (np.exp(b) - 1)).round(2)
+```
+
+# Exercise 6 — The retail series: dynamic harmonic regression
+
+These chunks run when `data/external/retail.xlsx` (from <https://otexts.com/fpp2/extrafiles/retail.xlsx>)
+is present — it is downloaded automatically when internet access is available. As in earlier chapters the
+series is column `A3349873A`, training data end in 2010 and 2011–2013 is the test set.
+
+### Load the retail series {.tabset .tabset-pills}
+
+#### R
+
+```{r ex6-load, eval=has_retail}
+retaildata <- readxl::read_excel(retail_file, skip = 1)
+myts <- ts(retaildata[["A3349873A"]], frequency = 12, start = c(1982, 4))
+myts_train <- window(myts, end = c(2010, 12)); myts_test <- window(myts, start = 2011)
+(lambda <- BoxCox.lambda(myts_train))
+```
+
+#### Python
+
+```{python ex6-load-py}
+if has_retail:
+    retaildata = pd.read_excel(RETAIL, skiprows=1)
+    myts = fpp.make_ts(retaildata["A3349873A"].to_numpy(dtype=float), start=(1982, 4), frequency=12, name="retail")
+    myts_train = fpp.window(myts, end=(2010, 12))
+    myts_test = fpp.window(myts, start=2011)
+    lam = fpp.box_cox_lambda(myts_train)
+    print("lambda =", round(lam, 4))
+else:
+    print("retail.xlsx not found -- download it to data/external/ to run Exercise 6")
+```
+
+### a. Choose the number of Fourier terms by AIC {.tabset .tabset-pills}
+
+#### R
+
+```{r ex6a, eval=has_retail}
+aic_K <- sapply(1:6, function(K) {
+  auto.arima(myts_train, xreg = fourier(myts_train, K = K), seasonal = FALSE, lambda = lambda)$aic
+})
+(K_r <- which.min(aic_K))
+fit_ret <- auto.arima(myts_train, xreg = fourier(myts_train, K = K_r), seasonal = FALSE, lambda = lambda)
+fit_ret
+```
+
+#### Python
+
+```{python ex6a-py}
+if has_retail:
+    z = fpp.box_cox(myts_train, lam).to_numpy()
+    aic_K = [AutoARIMA(seasonal=False).fit(z, X=c9.fourier(len(z), 12, K).to_numpy()).model_["aic"] for K in range(1, 7)]
+    K_py = int(np.argmin(aic_K)) + 1
+    fit_ret = AutoARIMA(seasonal=False).fit(z, X=c9.fourier(len(z), 12, K_py).to_numpy())
+    print("best K:", K_py, "|", c9.arima_label(fit_ret))
+```
+
+### b. Residual check {.tabset .tabset-pills}
+
+#### R
+
+```{r ex6b, eval=has_retail}
+checkresiduals(fit_ret)
+```
+
+#### Python
+
+```{python ex6b-py}
+if has_retail:
+    res = pd.Series(fit_ret.model_["residuals"], index=myts_train.index)
+    res.attrs = dict(myts_train.attrs)
+    p_ = fpp.checkresiduals(res, df=c9.arma_df(fit_ret), title="Residuals from " + c9.arima_label(fit_ret))
+```
+
+Retail residuals usually still show some seasonal autocorrelation at lags 12/24: the fixed Fourier pattern
+cannot follow a seasonal shape that evolves over 30 years. The forecasts are usable, but the intervals may be too narrow.
+
+### c. Compare with the earlier models on the test set {.tabset .tabset-pills}
+
+#### R
+
+```{r ex6c, eval=has_retail}
+h <- length(myts_test)
+fcs <- list(
+  "Dynamic harmonic regression" = forecast(fit_ret, xreg = fourier(myts_train, K = K_r, h = h)),
+  "Seasonal naive" = snaive(myts_train, h = h),
+  "ETS" = forecast(ets(myts_train, lambda = lambda), h = h),
+  "Seasonal ARIMA" = forecast(auto.arima(myts_train, lambda = lambda), h = h))
+t(sapply(fcs, function(f) accuracy(f, myts_test)["Test set", c("RMSE", "MAE", "MAPE", "MASE")]))
+autoplot(window(myts, start = 2005)) +
+  autolayer(fcs[[1]], series = "DHR", PI = FALSE) + autolayer(fcs[[3]], series = "ETS", PI = FALSE) +
+  autolayer(fcs[[4]], series = "ARIMA", PI = FALSE)
+```
+
+#### Python
+
+```{python ex6c-py}
+if has_retail:
+    h = len(myts_test)
+    inv = lambda v: fpp.inv_box_cox(v, lam)
+    fc = {
+        "Dynamic harmonic regression": inv(fit_ret.predict(h=h, X=c9.fourier(len(z), 12, K_py, h=h).to_numpy())["mean"]),
+        "Seasonal naive": fpp.snaive(myts_train, h=h).mean.to_numpy(),
+        "ETS": inv(AutoETS(season_length=12).fit(z).predict(h=h)["mean"]),
+        "Seasonal ARIMA": inv(AutoARIMA(season_length=12).fit(z).predict(h=h)["mean"]),
+    }
+    cols = ["RMSE", "MAE", "MAPE", "MASE"]
+    print(pd.DataFrame({k: fpp.accuracy(v, myts_test, train=myts_train).loc["Test set", cols] for k, v in fc.items()}).T.round(3))
+```
+
+The dynamic harmonic regression is typically competitive with (but not clearly better than) ETS and
+seasonal ARIMA for monthly retail data: with m = 12 a seasonal ARIMA/ETS can let the seasonal pattern
+evolve, which a fixed Fourier pattern cannot. Fourier terms pay off mainly for long seasonal periods
+(weekly, daily, sub-daily data).
+
+*Reference: Hyndman, R.J., & Athanasopoulos, G. (2018). Forecasting: Principles and Practice
+(2nd ed.). OTexts. <https://otexts.com/fpp2/>*
